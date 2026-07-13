@@ -1,0 +1,120 @@
+// ---------------------------------------------------------------------------
+// HTTP + WebSocket Server. Liefert im Produktivbetrieb auch den Client aus.
+// ---------------------------------------------------------------------------
+
+import http from 'node:http';
+import path from 'node:path';
+import fs from 'node:fs';
+import { fileURLToPath } from 'node:url';
+import express from 'express';
+import { Server } from 'socket.io';
+import { RoomManager } from './rooms.js';
+import { GameError } from './game.js';
+import { createPersist } from './persist.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const PORT = Number(process.env.PORT || 3000);
+
+async function main(): Promise<void> {
+  const persist = await createPersist();
+
+  const app = express();
+  const httpServer = http.createServer(app);
+  const io = new Server(httpServer, {
+    cors: { origin: true, methods: ['GET', 'POST'] },
+  });
+
+  const rooms = new RoomManager(io, persist);
+
+  app.get('/healthz', (_req, res) => { res.send('ok'); });
+
+  // Statischer Client (Vite-Build) — liegt unter server/public
+  const pub = path.resolve(__dirname, '../../../public');
+  if (fs.existsSync(pub)) {
+    app.use(express.static(pub));
+    app.get(/^\/(?!socket\.io|healthz).*/, (_req, res) => {
+      res.sendFile(path.join(pub, 'index.html'));
+    });
+  }
+
+  io.on('connection', (socket) => {
+    let auth: { code: string; secret: string } | null = null;
+
+    const safe = (fn: (payload: any) => any) => (payload: any, ack?: (r: any) => void) => {
+      try {
+        const result = fn(payload ?? {});
+        ack?.({ ok: true, ...result });
+      } catch (e) {
+        const msg = e instanceof GameError ? e.message : 'Interner Fehler.';
+        if (!(e instanceof GameError)) console.error(e);
+        ack?.({ ok: false, error: msg });
+      }
+    };
+
+    socket.on('room:create', safe(({ name }) => {
+      const { game, secret, seat } = rooms.create(String(name ?? ''));
+      auth = { code: game.code, secret };
+      socket.join(game.code);
+      return { code: game.code, token: `${game.code}.${secret}`, seat, state: game.snapshot() };
+    }));
+
+    socket.on('room:join', safe(({ code, name }) => {
+      const { game, secret, seat } = rooms.join(String(code ?? ''), String(name ?? ''));
+      auth = { code: game.code, secret };
+      socket.join(game.code);
+      return { code: game.code, token: `${game.code}.${secret}`, seat, state: game.snapshot() };
+    }));
+
+    socket.on('room:resume', safe(({ token }) => {
+      const { game, secret, seat } = rooms.resume(String(token ?? ''));
+      auth = { code: game.code, secret };
+      socket.join(game.code);
+      game.setConnected(secret, true);
+      return { code: game.code, seat, state: game.snapshot() };
+    }));
+
+    const withGame = (fn: (game: ReturnType<RoomManager['get']>, secret: string, payload: any) => any) =>
+      safe((payload: any) => {
+        if (!auth) throw new GameError('Nicht angemeldet.');
+        const game = rooms.get(auth.code);
+        return fn(game, auth.secret, payload);
+      });
+
+    socket.on('room:seat', withGame((g, secret, { seat }) => ({ seat: g.setSeat(secret, Number(seat)) })));
+    socket.on('room:settings', withGame((g, secret, { settings }) => { g.setSettings(secret, settings ?? {}); }));
+    socket.on('room:start', withGame((g, secret) => { g.start(secret); }));
+    socket.on('room:leave', withGame((_g, secret) => {
+      if (auth) {
+        rooms.leaveLobby(auth.code, secret);
+        socket.leave(auth.code);
+        auth = null;
+      }
+    }));
+
+    socket.on('game:shot', withGame((g, secret, { dx, dy }) => { g.shot(secret, Number(dx), Number(dy)); }));
+    socket.on('game:joker', withGame((g, secret, { play }) => { g.jokerVote(secret, Boolean(play)); }));
+    socket.on('game:assign', withGame((g, secret, { assignments }) => { g.assign(secret, assignments ?? {}); }));
+    socket.on('game:confirmDrink', withGame((g, secret) => { g.confirmDrink(secret); }));
+    socket.on('game:next', withGame((g, secret) => { g.next(secret); }));
+    socket.on('game:skip', withGame((g, secret) => { g.skip(secret); }));
+    socket.on('game:rematch', withGame((g, secret) => { g.rematch(secret); }));
+
+    socket.on('disconnect', () => {
+      if (!auth) return;
+      try {
+        rooms.get(auth.code).setConnected(auth.secret, false);
+      } catch {
+        /* Raum existiert nicht mehr */
+      }
+    });
+  });
+
+  httpServer.listen(PORT, () => {
+    console.log(`Leberschuss-Server läuft auf Port ${PORT}`);
+  });
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});

@@ -1,0 +1,359 @@
+import { useEffect, useMemo, useState } from 'react';
+import type { GameSnapshot, TeamId } from '@shared/types';
+import { teamOfSeat, seatsOfTeam } from '@shared/types';
+import { call } from '../net';
+import BoardCanvas, { currentShooterFromSnapshot } from './BoardCanvas';
+
+interface Props {
+  state: GameSnapshot;
+  seat: number;
+  onLeave: () => void;
+}
+
+export default function GameView({ state, seat, onLeave }: Props) {
+  const [error, setError] = useState<string | null>(null);
+  const [now, setNow] = useState(Date.now());
+
+  const myTeam = teamOfSeat(seat);
+  const oppTeam: TeamId = myTeam === 'A' ? 'B' : 'A';
+  const shooter = currentShooterFromSnapshot(state);
+  const canShoot = state.phase === 'shooting' && !state.simRunning && shooter === seat;
+  const isHost = state.hostSeat === seat;
+
+  // Countdown-Anzeige bei aktivem Timer
+  useEffect(() => {
+    if (!state.turn?.deadline) return;
+    const t = setInterval(() => setNow(Date.now()), 500);
+    return () => clearInterval(t);
+  }, [state.turn?.deadline]);
+
+  useEffect(() => {
+    if (!error) return;
+    const t = setTimeout(() => setError(null), 3500);
+    return () => clearTimeout(t);
+  }, [error]);
+
+  const doCall = async (event: string, payload?: unknown) => {
+    const res = await call(event, payload);
+    if (!res.ok && res.error) setError(res.error);
+  };
+
+  const playerBySeat = (s: number) => state.players.find((p) => p.seat === s);
+  const nameOf = (s: number) => playerBySeat(s)?.name ?? `Sitz ${s + 1}`;
+
+  const shooterDisconnected =
+    shooter !== null && !state.simRunning && playerBySeat(shooter)?.connected === false;
+
+  const secondsLeft = state.turn?.deadline
+    ? Math.max(0, Math.ceil((state.turn.deadline - now) / 1000))
+    : null;
+
+  const banner = useMemo(() => {
+    if (state.phase !== 'shooting') return null;
+    if (state.simRunning) return 'Die Deckel rollen …';
+    if (shooter === null) return null;
+    const extra = state.turn?.extraSeat !== null && state.turn?.extraSeat !== undefined;
+    const who = shooter === seat ? 'Du bist dran — ziehe an deinem Deckel!' : `${nameOf(shooter)} ist dran …`;
+    return extra ? `Extra-Schuss: ${who}` : who;
+  }, [state, shooter, seat]);
+
+  return (
+    <div className="game">
+      <header className="game-header">
+        <div className="hdr-left">
+          <span className="hdr-round">Runde {state.round}</span>
+          <span className={`hdr-badge team-${state.startTeam?.toLowerCase()}`}>
+            Startrecht: Team {state.startTeam}
+          </span>
+        </div>
+        <div className="hdr-right">
+          {secondsLeft !== null && shooter !== null && (
+            <span className={`hdr-timer ${secondsLeft <= 10 ? 'urgent' : ''}`}>⏱ {secondsLeft}s</span>
+          )}
+          <span className="hdr-code">{state.code}</span>
+        </div>
+      </header>
+
+      <TeamPanel state={state} team={oppTeam} mySeat={seat} shooter={shooter} label="Gegner" />
+
+      <div className="board-area">
+        <BoardCanvas
+          state={state}
+          seat={seat}
+          canShoot={canShoot}
+          onShot={(dx, dy) => void doCall('game:shot', { dx, dy })}
+        />
+
+        {banner && <div className={`turn-banner ${canShoot ? 'me' : ''}`}>{banner}</div>}
+
+        {shooterDisconnected && isHost && (
+          <button className="btn small skip-btn" onClick={() => void doCall('game:skip')}>
+            Schuss von {nameOf(shooter!)} überspringen
+          </button>
+        )}
+
+        {state.phase === 'joker' && <JokerOverlay state={state} seat={seat} doCall={doCall} />}
+        {state.phase === 'drinking' && <DrinkOverlay state={state} seat={seat} doCall={doCall} />}
+        {state.phase === 'gameover' && (
+          <GameOverOverlay state={state} seat={seat} doCall={doCall} onLeave={onLeave} />
+        )}
+      </div>
+
+      <TeamPanel state={state} team={myTeam} mySeat={seat} shooter={shooter} label="Dein Team" />
+
+      <footer className="game-log">
+        {state.log.slice(-2).map((line, i) => <div key={i}>{line}</div>)}
+      </footer>
+
+      {error && <div className="toast error">{error}</div>}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+
+function TeamPanel({ state, team, mySeat, shooter, label }: {
+  state: GameSnapshot;
+  team: TeamId;
+  mySeat: number;
+  shooter: number | null;
+  label: string;
+}) {
+  const seats = seatsOfTeam(team);
+  return (
+    <div className={`team-panel team-${team.toLowerCase()}`}>
+      <div className="team-panel-label">
+        {label} · Team {team}
+        {state.omaTeam === team && <span title="Böse Oma"> 👵</span>}
+        {state.jokerAvailable[team] && <span className="joker-chip" title="Oma-Joker verfügbar">Joker ✓</span>}
+      </div>
+      <div className="team-panel-players">
+        {seats.map((s) => (
+          <PlayerCard
+            key={s}
+            state={state}
+            seat={s}
+            me={s === mySeat}
+            active={shooter === s && state.phase === 'shooting'}
+          />
+        ))}
+      </div>
+    </div>
+  );
+}
+
+function PlayerCard({ state, seat, me, active }: {
+  state: GameSnapshot;
+  seat: number;
+  me: boolean;
+  active: boolean;
+}) {
+  const p = state.players.find((x) => x.seat === seat);
+  const beers = state.beers[seat] ?? [];
+  const nonEmpty = beers.filter((b) => b.remaining > 0);
+  const activeBeer = nonEmpty[0];
+  const total = beers.reduce((s, b) => s + b.remaining, 0);
+  const fill = activeBeer ? activeBeer.remaining / state.settings.sipsPerBeer : 0;
+
+  return (
+    <div className={`player-card ${active ? 'active' : ''} ${me ? 'me' : ''}`}>
+      <div className="pc-name">
+        <span className={`conn-dot ${p?.connected ? 'on' : 'off'}`} />
+        {p?.name ?? '—'}{me ? ' (Du)' : ''}
+      </div>
+      <div className="pc-beers">
+        <div className="glass" title={`Aktives Bier: ${activeBeer?.remaining ?? 0}/${state.settings.sipsPerBeer}`}>
+          <div className="glass-fill" style={{ height: `${Math.round(fill * 100)}%` }} />
+        </div>
+        <div className="pc-beer-text">
+          <span className="pc-total">{total}</span> Schlücke übrig
+          {nonEmpty.length > 1 && <span className="pc-extra"> · {nonEmpty.length} Biere!</span>}
+          {total === 0 && ' 🎉'}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+
+function JokerOverlay({ state, seat, doCall }: {
+  state: GameSnapshot;
+  seat: number;
+  doCall: (e: string, p?: unknown) => Promise<void>;
+}) {
+  const myTeam = teamOfSeat(seat);
+  const prov = state.provisional ?? { sipsA: 0, sipsB: 0 };
+  const eligible = state.jokerAvailable[myTeam] && !state.jokerDecided.includes(myTeam);
+
+  return (
+    <div className="overlay">
+      <div className="modal">
+        <h3>Joker-Fenster 👵</h3>
+        <div className="score-line">
+          <span className="team-a">Team A: {prov.sipsA}</span>
+          <span className="team-b">Team B: {prov.sipsB}</span>
+        </div>
+        <p className="hint">
+          Die Oma löscht <strong>alle</strong> Schlücke dieser Runde — auch die eigenen.
+          Mutter-Treffer bleiben bestehen.
+        </p>
+        {eligible ? (
+          <div className="modal-actions">
+            <button className="btn danger" onClick={() => void doCall('game:joker', { play: true })}>
+              Oma spielen!
+            </button>
+            <button className="btn" onClick={() => void doCall('game:joker', { play: false })}>
+              Passen
+            </button>
+          </div>
+        ) : (
+          <p className="hint">
+            {state.jokerDecided.includes(myTeam)
+              ? 'Euer Team hat entschieden — warte auf das andere Team …'
+              : 'Euer Joker ist bereits verbraucht — warte auf das andere Team …'}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function DrinkOverlay({ state, seat, doCall }: {
+  state: GameSnapshot;
+  seat: number;
+  doCall: (e: string, p?: unknown) => Promise<void>;
+}) {
+  const r = state.result;
+  const d = state.drink;
+  if (!r) return null;
+  const myTeam = teamOfSeat(seat);
+
+  const jokerNote = r.jokerUsedBy.length > 0 && (
+    <p className="joker-note">
+      👵 Team {r.jokerUsedBy.join(' & ')} hat die Oma gespielt — alle Schlücke verfallen!
+      {(r.rawSipsA > 0 || r.rawSipsB > 0) && ` (Es wären A ${r.rawSipsA} : ${r.rawSipsB} B gewesen.)`}
+    </p>
+  );
+
+  const mutterNotes = r.mutterHits.map((m) => (
+    <p key={m.team} className="mutter-note">
+      💥 „Deine Mutter“! Team {m.team} erhält {2 * m.count} neue volle Biere.
+    </p>
+  ));
+
+  if (!r.drinkTeam || r.net === 0) {
+    return (
+      <div className="overlay">
+        <div className="modal">
+          <h3>Rundenwertung</h3>
+          <div className="score-line">
+            <span className="team-a">Team A: {r.sipsA}</span>
+            <span className="team-b">Team B: {r.sipsB}</span>
+          </div>
+          {jokerNote}
+          {mutterNotes}
+          <p>Ausgleich — niemand trinkt diese Runde.</p>
+          <div className="modal-actions">
+            <button className="btn primary" onClick={() => void doCall('game:next')}>Weiter</button>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const seats = seatsOfTeam(r.drinkTeam);
+  const a = d?.assignments[seats[0]] ?? 0;
+  const b = d?.assignments[seats[1]] ?? 0;
+  const mine = myTeam === r.drinkTeam;
+  const iConfirmed = d?.confirmed.includes(seat) ?? false;
+  const nameOf = (s: number) => state.players.find((p) => p.seat === s)?.name ?? '—';
+
+  const setSplit = (na: number) => {
+    const clamped = Math.max(0, Math.min(r.net, na));
+    void doCall('game:assign', {
+      assignments: { [seats[0]]: clamped, [seats[1]]: r.net - clamped },
+    });
+  };
+
+  return (
+    <div className="overlay">
+      <div className="modal">
+        <h3>Trinken 🍺</h3>
+        <div className="score-line">
+          <span className="team-a">Team A: {r.sipsA}</span>
+          <span className="team-b">Team B: {r.sipsB}</span>
+        </div>
+        {jokerNote}
+        {mutterNotes}
+        <p>
+          <strong>Team {r.drinkTeam}</strong> trinkt die Differenz:{' '}
+          <strong>{r.net} {r.net === 1 ? 'Schluck' : 'Schlücke'}</strong>
+        </p>
+
+        <div className="split">
+          <div className="split-row">
+            <span className="split-name">{nameOf(seats[0])}</span>
+            {mine && <button className="btn tiny" disabled={a <= 0} onClick={() => setSplit(a - 1)}>−</button>}
+            <span className="split-val">{a}</span>
+            {mine && <button className="btn tiny" disabled={a >= r.net} onClick={() => setSplit(a + 1)}>+</button>}
+          </div>
+          <div className="split-row">
+            <span className="split-name">{nameOf(seats[1])}</span>
+            {mine && <button className="btn tiny" disabled={b <= 0} onClick={() => setSplit(a + 1)}>−</button>}
+            <span className="split-val">{b}</span>
+            {mine && <button className="btn tiny" disabled={b >= r.net} onClick={() => setSplit(a - 1)}>+</button>}
+          </div>
+        </div>
+
+        {mine ? (
+          <div className="modal-actions">
+            <button className="btn primary" disabled={iConfirmed} onClick={() => void doCall('game:confirmDrink')}>
+              {iConfirmed ? 'Warte auf Teamkollegen …' : 'Getrunken ✓'}
+            </button>
+          </div>
+        ) : (
+          <p className="hint">Team {r.drinkTeam} verteilt und trinkt … Prost!</p>
+        )}
+        {d && d.confirmed.length > 0 && (
+          <p className="hint">Bestätigt: {d.confirmed.map(nameOf).join(', ')}</p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+function GameOverOverlay({ state, seat, doCall, onLeave }: {
+  state: GameSnapshot;
+  seat: number;
+  doCall: (e: string, p?: unknown) => Promise<void>;
+  onLeave: () => void;
+}) {
+  const isHost = state.hostSeat === seat;
+  const myTeam = teamOfSeat(seat);
+  const won = state.winner === myTeam;
+
+  return (
+    <div className="overlay">
+      <div className="modal">
+        {state.winner === 'draw' ? (
+          <h3>Unentschieden! 🤝</h3>
+        ) : (
+          <h3>{won ? 'Ihr habt gewonnen! 🏆' : `Team ${state.winner} gewinnt!`}</h3>
+        )}
+        <p>
+          {state.winner === 'draw'
+            ? 'Beide Teams haben ihre Biere in derselben Runde geleert.'
+            : `Team ${state.winner} hat alle Biere geleert — nach ${state.round} Runden.`}
+        </p>
+        <div className="modal-actions">
+          {isHost && (
+            <button className="btn primary" onClick={() => void doCall('game:rematch')}>Revanche</button>
+          )}
+          <button className="btn ghost" onClick={onLeave}>Verlassen</button>
+        </div>
+        {!isHost && <p className="hint">Der Host kann eine Revanche starten.</p>}
+      </div>
+    </div>
+  );
+}

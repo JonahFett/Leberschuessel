@@ -1,0 +1,88 @@
+import { useEffect, useState } from 'react';
+import type { GameSnapshot } from '@shared/types';
+import { socket, call, storage, type Ack } from './net';
+import Home from './ui/Home';
+import Lobby from './ui/Lobby';
+import GameView from './ui/Game';
+
+interface JoinAck extends Ack {
+  code?: string;
+  token?: string;
+  seat?: number;
+  state?: GameSnapshot;
+}
+
+export default function App() {
+  const [state, setState] = useState<GameSnapshot | null>(null);
+  const [seat, setSeat] = useState<number | null>(storage.getSeat());
+  const [resuming, setResuming] = useState<boolean>(!!storage.getToken());
+  const [connected, setConnected] = useState<boolean>(socket.connected);
+
+  useEffect(() => {
+    const onState = (s: GameSnapshot) => setState(s);
+    const onConnect = () => {
+      setConnected(true);
+      const token = storage.getToken();
+      if (token) {
+        call<JoinAck>('room:resume', { token }).then((res) => {
+          if (res.ok && res.state) {
+            setSeat(res.seat!);
+            storage.setSeat(res.seat!);
+            setState(res.state);
+          } else {
+            storage.clearSession();
+            setState(null);
+            setSeat(null);
+          }
+          setResuming(false);
+        });
+      } else {
+        setResuming(false);
+      }
+    };
+    const onDisconnect = () => setConnected(false);
+
+    socket.on('state', onState);
+    socket.on('connect', onConnect);
+    socket.on('disconnect', onDisconnect);
+    if (socket.connected) onConnect();
+
+    return () => {
+      socket.off('state', onState);
+      socket.off('connect', onConnect);
+      socket.off('disconnect', onDisconnect);
+    };
+  }, []);
+
+  const enter = (res: JoinAck) => {
+    if (res.token !== undefined && res.seat !== undefined) {
+      storage.setSession(res.token, res.seat);
+      setSeat(res.seat);
+    }
+    if (res.state) setState(res.state);
+  };
+
+  const leave = async () => {
+    await call('room:leave');
+    storage.clearSession();
+    setState(null);
+    setSeat(null);
+  };
+
+  if (resuming) {
+    return <div className="center-screen"><div className="spinner" /> Verbinde …</div>;
+  }
+
+  return (
+    <div className="app">
+      {!connected && state && <div className="conn-banner">Verbindung getrennt — versuche erneut zu verbinden …</div>}
+      {!state || seat === null ? (
+        <Home onEnter={enter} />
+      ) : state.phase === 'lobby' ? (
+        <Lobby state={state} seat={seat} onSeatChange={(s) => { setSeat(s); storage.setSeat(s); }} onLeave={leave} />
+      ) : (
+        <GameView state={state} seat={seat} onLeave={leave} />
+      )}
+    </div>
+  );
+}

@@ -1,0 +1,710 @@
+// ---------------------------------------------------------------------------
+// Autoritative Spiellogik: Runden-Statemaschine für Leberschuss.
+// ---------------------------------------------------------------------------
+
+import { randomUUID } from 'node:crypto';
+import {
+  CAP_R, START_FIELDS, START_POS,
+  MUTTER_TOP, MUTTER_BOTTOM, TRI_TOP, TRI_BOTTOM,
+  circleTouchesPoly, zoneValue,
+} from '../../shared/board.js';
+import {
+  type TeamId, type Phase, type Settings, type Beer, type RoundResult,
+  type TurnState, type DrinkState, type GameSnapshot,
+  DEFAULT_SETTINGS, teamOfSeat, seatsOfTeam, otherTeam,
+} from '../../shared/types.js';
+import {
+  type Body, step, allAsleep, MAX_SPEED, DRAG_TO_SPEED,
+} from './physics.js';
+
+export interface InternalPlayer {
+  secret: string;
+  name: string;
+  seat: number;
+  connected: boolean;
+  isHost: boolean;
+}
+
+export interface GameOptions {
+  /** Simulation synchron durchlaufen (für Tests) */
+  syncSim?: boolean;
+  onChange?: () => void;
+  onCaps?: (caps: { seat: number; x: number; y: number }[]) => void;
+  forceOma?: TeamId;
+}
+
+const MAX_EXTRA_SHOTS = 16;
+const JOKER_WINDOW_MS = 30_000;
+const NO_DRINK_AUTO_MS = 9_000;
+
+export class GameError extends Error {}
+
+export class Game {
+  code: string;
+  settings: Settings = { ...DEFAULT_SETTINGS };
+  players: InternalPlayer[] = [];
+  phase: Phase = 'lobby';
+  caps: Body[] = START_POS.map(([x, y]) => ({ x, y, vx: 0, vy: 0 }));
+  simRunning = false;
+  round = 0;
+  omaTeam: TeamId | null = null;
+  startTeam: TeamId | null = null;
+  jokerAvailable: Record<TeamId, boolean> = { A: true, B: true };
+  jokerDecision: Partial<Record<TeamId, boolean>> = {};
+  provisional: { sipsA: number; sipsB: number } | null = null;
+  turn: TurnState | null = null;
+  beers: Record<number, Beer[]> = {};
+  result: RoundResult | null = null;
+  drink: DrinkState | null = null;
+  winner: TeamId | 'draw' | null = null;
+  lastOverflow: Record<TeamId, number> = { A: 0, B: 0 };
+  log: string[] = [];
+
+  private simTimer: ReturnType<typeof setInterval> | null = null;
+  private turnTimer: ReturnType<typeof setTimeout> | null = null;
+  private phaseTimer: ReturnType<typeof setTimeout> | null = null;
+  private skippedExtra = new Set<number>();
+  private opts: GameOptions;
+
+  constructor(code: string, opts: GameOptions = {}) {
+    this.code = code;
+    this.opts = opts;
+  }
+
+  // ------------------------------------------------------------- Lobby ----
+
+  addPlayer(name: string): InternalPlayer {
+    if (this.phase !== 'lobby') throw new GameError('Das Spiel läuft bereits.');
+    const taken = new Set(this.players.map((p) => p.seat));
+    let seat = -1;
+    for (let s = 0; s < 4; s++) if (!taken.has(s)) { seat = s; break; }
+    if (seat === -1) throw new GameError('Die Lobby ist voll.');
+    const player: InternalPlayer = {
+      secret: randomUUID(),
+      name: name.trim().slice(0, 20) || `Spieler ${seat + 1}`,
+      seat,
+      connected: true,
+      isHost: this.players.length === 0,
+    };
+    this.players.push(player);
+    this.pushLog(`${player.name} ist beigetreten.`);
+    this.emitChange();
+    return player;
+  }
+
+  playerBySecret(secret: string): InternalPlayer {
+    const p = this.players.find((x) => x.secret === secret);
+    if (!p) throw new GameError('Spieler nicht gefunden.');
+    return p;
+  }
+
+  setSeat(secret: string, seat: number): number {
+    if (this.phase !== 'lobby') throw new GameError('Sitzwechsel nur in der Lobby.');
+    if (!Number.isInteger(seat) || seat < 0 || seat > 3) throw new GameError('Ungültiger Sitz.');
+    const p = this.playerBySecret(secret);
+    if (this.players.some((x) => x.seat === seat && x.secret !== secret)) {
+      throw new GameError('Sitz ist belegt.');
+    }
+    p.seat = seat;
+    this.emitChange();
+    return seat;
+  }
+
+  setSettings(secret: string, s: Partial<Settings>): void {
+    if (this.phase !== 'lobby') throw new GameError('Einstellungen nur in der Lobby.');
+    const p = this.playerBySecret(secret);
+    if (!p.isHost) throw new GameError('Nur der Host darf Einstellungen ändern.');
+    if (s.sipsPerBeer !== undefined) {
+      if (!Number.isInteger(s.sipsPerBeer) || s.sipsPerBeer < 1 || s.sipsPerBeer > 30) {
+        throw new GameError('Schlücke pro Bier: 1–30.');
+      }
+      this.settings.sipsPerBeer = s.sipsPerBeer;
+    }
+    if (s.tieVariant !== undefined) {
+      if (s.tieVariant !== 'A' && s.tieVariant !== 'B') throw new GameError('Ungültige Variante.');
+      this.settings.tieVariant = s.tieVariant;
+    }
+    if (s.shotTimerSec !== undefined) {
+      if (!Number.isInteger(s.shotTimerSec) || s.shotTimerSec < 0 || s.shotTimerSec > 180) {
+        throw new GameError('Timer: 0–180 s.');
+      }
+      this.settings.shotTimerSec = s.shotTimerSec;
+    }
+    this.emitChange();
+  }
+
+  start(secret: string): void {
+    if (this.phase !== 'lobby') throw new GameError('Das Spiel läuft bereits.');
+    const p = this.playerBySecret(secret);
+    if (!p.isHost) throw new GameError('Nur der Host kann starten.');
+    if (this.players.length !== 4) throw new GameError('Es werden 4 Spieler benötigt.');
+    this.initGame();
+  }
+
+  rematch(secret: string): void {
+    if (this.phase !== 'gameover') throw new GameError('Revanche nur nach Spielende.');
+    const p = this.playerBySecret(secret);
+    if (!p.isHost) throw new GameError('Nur der Host kann eine Revanche starten.');
+    this.initGame();
+  }
+
+  private initGame(): void {
+    this.round = 1;
+    this.omaTeam = this.opts.forceOma ?? (Math.random() < 0.5 ? 'A' : 'B');
+    this.startTeam = this.omaTeam;
+    this.jokerAvailable = { A: true, B: true };
+    this.lastOverflow = { A: 0, B: 0 };
+    this.winner = null;
+    this.beers = {};
+    for (let s = 0; s < 4; s++) this.beers[s] = [{ remaining: this.settings.sipsPerBeer }];
+    this.pushLog(`Team ${this.omaTeam} hat die böse Oma und beginnt.`);
+    this.beginRound();
+  }
+
+  // ------------------------------------------------------------- Runden ---
+
+  private orderFor(team: TeamId): number[] {
+    // Startteam-Spieler 1, diagonal gegenüberliegender Gegner, Startteam-Spieler 2, letzter Gegner.
+    // Diagonalen: 0<->3, 1<->2.
+    return team === 'A' ? [0, 3, 1, 2] : [2, 1, 3, 0];
+  }
+
+  private beginRound(): void {
+    this.clearTimers();
+    for (let s = 0; s < 4; s++) {
+      this.caps[s] = { x: START_POS[s][0], y: START_POS[s][1], vx: 0, vy: 0 };
+    }
+    this.skippedExtra.clear();
+    this.turn = {
+      order: this.orderFor(this.startTeam!),
+      index: 0,
+      extraSeat: null,
+      shotsTaken: [],
+      lostShots: [],
+      extraCount: 0,
+      deadline: null,
+    };
+    this.result = null;
+    this.drink = null;
+    this.provisional = null;
+    this.jokerDecision = {};
+    this.phase = 'shooting';
+    this.pushLog(`Runde ${this.round} — Team ${this.startTeam} beginnt.`);
+    this.proceedTurn();
+  }
+
+  currentShooter(): number | null {
+    if (this.phase !== 'shooting' || !this.turn) return null;
+    if (this.turn.extraSeat !== null) return this.turn.extraSeat;
+    if (this.turn.index < 4) return this.turn.order[this.turn.index];
+    return null;
+  }
+
+  private capOnOwnStart(seat: number): boolean {
+    const c = this.caps[seat];
+    return circleTouchesPoly(c.x, c.y, CAP_R, START_FIELDS[seat]);
+  }
+
+  private startFieldOccupied(seat: number): boolean {
+    return this.caps.some((c) => circleTouchesPoly(c.x, c.y, CAP_R, START_FIELDS[seat]));
+  }
+
+  /** Nächsten gültigen Zug ermitteln (reguläre Schüsse, dann Extra-Schüsse). */
+  private proceedTurn(): void {
+    const t = this.turn!;
+    // Reguläre Schüsse
+    while (t.index < 4) {
+      const seat = t.order[t.index];
+      if (!this.capOnOwnStart(seat)) {
+        // Aus dem Startfeld geschossen, bevor der Spieler dran war -> Schuss verloren.
+        t.lostShots.push(seat);
+        this.pushLog(`${this.nameOf(seat)} wurde aus dem Startfeld geschossen und verliert den Schuss.`);
+        t.index++;
+        continue;
+      }
+      this.armTurnTimer();
+      this.emitChange();
+      return;
+    }
+    // Extra-Phase: solange ein Startfeld belegt ist, schießt der Feld-Besitzer erneut.
+    t.extraSeat = null;
+    for (const seat of t.order) {
+      if (this.skippedExtra.has(seat)) continue;
+      if (!this.startFieldOccupied(seat)) continue;
+      if (t.extraCount >= MAX_EXTRA_SHOTS) {
+        this.pushLog('Maximale Anzahl an Extra-Schüssen erreicht — die Runde wird gewertet.');
+        this.endShooting();
+        return;
+      }
+      t.extraCount++;
+      t.extraSeat = seat;
+      this.pushLog(`Extra-Schuss für ${this.nameOf(seat)} (Startfeld belegt).`);
+      this.armTurnTimer();
+      this.emitChange();
+      return;
+    }
+    this.endShooting();
+  }
+
+  shot(secret: string, dx: number, dy: number): void {
+    const p = this.playerBySecret(secret);
+    if (this.phase !== 'shooting') throw new GameError('Gerade ist keine Schussphase.');
+    if (this.simRunning) throw new GameError('Die Deckel bewegen sich noch.');
+    if (this.currentShooter() !== p.seat) throw new GameError('Du bist nicht dran.');
+    if (!Number.isFinite(dx) || !Number.isFinite(dy)) throw new GameError('Ungültiger Schuss.');
+
+    const len = Math.hypot(dx, dy);
+    if (len < 6) throw new GameError('Zug zu kurz.');
+    const speed = Math.min(len * DRAG_TO_SPEED, MAX_SPEED);
+    // Slingshot: Schuss entgegen der Zugrichtung.
+    const cap = this.caps[p.seat];
+    cap.vx = (-dx / len) * speed;
+    cap.vy = (-dy / len) * speed;
+
+    this.clearTurnTimer();
+    if (this.turn!.extraSeat === null) this.turn!.shotsTaken.push(p.seat);
+    this.runSim();
+  }
+
+  /** Host: aktuellen Schuss überspringen (z. B. Spieler getrennt). */
+  skip(secret: string): void {
+    const p = this.playerBySecret(secret);
+    if (!p.isHost) throw new GameError('Nur der Host kann überspringen.');
+    if (this.phase !== 'shooting' || this.simRunning) throw new GameError('Gerade nicht möglich.');
+    const seat = this.currentShooter();
+    if (seat === null) throw new GameError('Niemand ist am Zug.');
+    this.pushLog(`Schuss von ${this.nameOf(seat)} wurde übersprungen.`);
+    this.skipCurrent();
+  }
+
+  private skipCurrent(): void {
+    this.clearTurnTimer();
+    const t = this.turn!;
+    if (t.extraSeat !== null) {
+      this.skippedExtra.add(t.extraSeat);
+      t.extraSeat = null;
+    } else {
+      t.lostShots.push(t.order[t.index]);
+      t.index++;
+    }
+    this.proceedTurn();
+  }
+
+  private armTurnTimer(): void {
+    this.clearTurnTimer();
+    const sec = this.settings.shotTimerSec;
+    if (sec > 0) {
+      this.turn!.deadline = Date.now() + sec * 1000;
+      this.turnTimer = setTimeout(() => {
+        if (this.phase === 'shooting' && !this.simRunning && this.currentShooter() !== null) {
+          this.pushLog(`Zeit abgelaufen — Schuss von ${this.nameOf(this.currentShooter()!)} verfällt.`);
+          this.skipCurrent();
+        }
+      }, sec * 1000);
+    } else {
+      this.turn!.deadline = null;
+    }
+  }
+
+  // ---------------------------------------------------------- Simulation --
+
+  private runSim(): void {
+    this.simRunning = true;
+    this.emitChange();
+    if (this.opts.syncSim) {
+      let guard = 60 * 60;
+      while (!allAsleep(this.caps) && guard-- > 0) step(this.caps);
+      this.settle();
+      return;
+    }
+    let tick = 0;
+    this.simTimer = setInterval(() => {
+      step(this.caps);
+      tick++;
+      if (tick % 2 === 0) this.emitCaps();
+      if (allAsleep(this.caps)) {
+        clearInterval(this.simTimer!);
+        this.simTimer = null;
+        this.settle();
+      }
+    }, 1000 / 60);
+  }
+
+  private settle(): void {
+    this.simRunning = false;
+    this.emitCaps();
+    const t = this.turn!;
+    if (t.extraSeat !== null) {
+      t.extraSeat = null;
+    } else {
+      t.index++;
+    }
+    this.proceedTurn();
+  }
+
+  // ------------------------------------------------------------ Wertung ---
+
+  private computeSips(): { sipsA: number; sipsB: number } {
+    let sipsA = 0;
+    let sipsB = 0;
+    for (const c of this.caps) {
+      // Oberes Dreieck wird von Team A verteidigt -> Treffer zählen für Team B.
+      sipsB += zoneValue(c.x, c.y, CAP_R, TRI_TOP);
+      // Unteres Dreieck wird von Team B verteidigt -> Treffer zählen für Team A.
+      sipsA += zoneValue(c.x, c.y, CAP_R, TRI_BOTTOM);
+    }
+    return { sipsA, sipsB };
+  }
+
+  private endShooting(): void {
+    this.clearTurnTimer();
+    this.turn!.extraSeat = null;
+    this.turn!.index = 4;
+    this.provisional = this.computeSips();
+    this.jokerDecision = {};
+    const anyJoker = this.jokerAvailable.A || this.jokerAvailable.B;
+    if (anyJoker) {
+      this.phase = 'joker';
+      for (const t of ['A', 'B'] as TeamId[]) {
+        if (!this.jokerAvailable[t]) this.jokerDecision[t] = false;
+      }
+      this.phaseTimer = setTimeout(() => {
+        for (const t of ['A', 'B'] as TeamId[]) {
+          if (this.jokerDecision[t] === undefined) this.jokerDecision[t] = false;
+        }
+        this.resolveRound();
+      }, JOKER_WINDOW_MS);
+      this.emitChange();
+    } else {
+      this.resolveRound();
+    }
+  }
+
+  jokerVote(secret: string, play: boolean): void {
+    const p = this.playerBySecret(secret);
+    if (this.phase !== 'joker') throw new GameError('Gerade ist kein Joker-Fenster.');
+    const team = teamOfSeat(p.seat);
+    if (!this.jokerAvailable[team]) throw new GameError('Euer Joker ist bereits verbraucht.');
+    if (this.jokerDecision[team] !== undefined) throw new GameError('Euer Team hat schon entschieden.');
+    this.jokerDecision[team] = play;
+    if (play) {
+      this.jokerAvailable[team] = false;
+      this.pushLog(`Team ${team} spielt die Oma — alle Schlücke der Runde verfallen!`);
+    }
+    if (this.jokerDecision.A !== undefined && this.jokerDecision.B !== undefined) {
+      if (this.phaseTimer) { clearTimeout(this.phaseTimer); this.phaseTimer = null; }
+      this.resolveRound();
+    } else {
+      this.emitChange();
+    }
+  }
+
+  private resolveRound(): void {
+    const raw = this.provisional ?? this.computeSips();
+    const used = (['A', 'B'] as TeamId[]).filter((t) => this.jokerDecision[t] === true);
+    const sipsA = used.length > 0 ? 0 : raw.sipsA;
+    const sipsB = used.length > 0 ? 0 : raw.sipsB;
+
+    // "Deine Mutter" — immun gegen den Joker, nur Endposition zählt.
+    // Deckel auf dem roten Feld von Seite X -> Team X erhält 2 neue Biere (1 pro Spieler).
+    const mutterHits: { team: TeamId; count: number }[] = [];
+    let hitsTop = 0;
+    let hitsBottom = 0;
+    for (const c of this.caps) {
+      if (circleTouchesPoly(c.x, c.y, CAP_R, MUTTER_TOP)) hitsTop++;
+      if (circleTouchesPoly(c.x, c.y, CAP_R, MUTTER_BOTTOM)) hitsBottom++;
+    }
+    if (hitsTop > 0) {
+      for (const seat of seatsOfTeam('A')) {
+        for (let k = 0; k < hitsTop; k++) {
+          this.beers[seat].unshift({ remaining: this.settings.sipsPerBeer });
+        }
+      }
+      mutterHits.push({ team: 'A', count: hitsTop });
+      this.pushLog(`Deine Mutter! Team A erhält ${2 * hitsTop} neue Biere.`);
+    }
+    if (hitsBottom > 0) {
+      for (const seat of seatsOfTeam('B')) {
+        for (let k = 0; k < hitsBottom; k++) {
+          this.beers[seat].unshift({ remaining: this.settings.sipsPerBeer });
+        }
+      }
+      mutterHits.push({ team: 'B', count: hitsBottom });
+      this.pushLog(`Deine Mutter! Team B erhält ${2 * hitsBottom} neue Biere.`);
+    }
+
+    const net = Math.abs(sipsA - sipsB);
+    const drinkTeam: TeamId | null = sipsA > sipsB ? 'A' : sipsB > sipsA ? 'B' : null;
+
+    this.result = {
+      sipsA, sipsB,
+      rawSipsA: raw.sipsA, rawSipsB: raw.sipsB,
+      jokerUsedBy: used,
+      mutterHits,
+      net,
+      drinkTeam,
+    };
+    this.phase = 'drinking';
+
+    if (drinkTeam && net > 0) {
+      const seats = seatsOfTeam(drinkTeam);
+      this.drink = {
+        assignments: { [seats[0]]: Math.ceil(net / 2), [seats[1]]: Math.floor(net / 2) },
+        confirmed: [],
+        overflow: 0,
+      };
+      this.pushLog(`Team ${drinkTeam} trinkt die Differenz: ${net} ${net === 1 ? 'Schluck' : 'Schlücke'}.`);
+    } else {
+      this.drink = { assignments: {}, confirmed: [], overflow: 0 };
+      this.pushLog('Gleichstand — niemand trinkt diese Runde.');
+      this.phaseTimer = setTimeout(() => this.advanceAfterDrink(), NO_DRINK_AUTO_MS);
+    }
+    this.emitChange();
+  }
+
+  // ------------------------------------------------------------ Trinken ---
+
+  assign(secret: string, assignments: Record<string, number>): void {
+    const p = this.playerBySecret(secret);
+    if (this.phase !== 'drinking' || !this.result?.drinkTeam || !this.drink) {
+      throw new GameError('Gerade wird nicht getrunken.');
+    }
+    const team = this.result.drinkTeam;
+    if (teamOfSeat(p.seat) !== team) throw new GameError('Nur das trinkende Team darf verteilen.');
+    const seats = seatsOfTeam(team);
+    const a = Number(assignments[String(seats[0])]);
+    const b = Number(assignments[String(seats[1])]);
+    if (!Number.isInteger(a) || !Number.isInteger(b) || a < 0 || b < 0 || a + b !== this.result.net) {
+      throw new GameError('Ungültige Verteilung.');
+    }
+    this.drink.assignments = { [seats[0]]: a, [seats[1]]: b };
+    this.drink.confirmed = [];
+    this.emitChange();
+  }
+
+  confirmDrink(secret: string): void {
+    const p = this.playerBySecret(secret);
+    if (this.phase !== 'drinking' || !this.result?.drinkTeam || !this.drink) {
+      throw new GameError('Gerade wird nicht getrunken.');
+    }
+    if (teamOfSeat(p.seat) !== this.result.drinkTeam) throw new GameError('Dein Team trinkt nicht.');
+    if (!this.drink.confirmed.includes(p.seat)) this.drink.confirmed.push(p.seat);
+    const seats = seatsOfTeam(this.result.drinkTeam);
+    if (seats.every((s) => this.drink!.confirmed.includes(s))) {
+      this.applyDrinks();
+    } else {
+      this.emitChange();
+    }
+  }
+
+  /** Weiter, wenn niemand trinkt. */
+  next(secret: string): void {
+    this.playerBySecret(secret);
+    if (this.phase !== 'drinking' || this.result?.drinkTeam) throw new GameError('Gerade nicht möglich.');
+    this.advanceAfterDrink();
+  }
+
+  private applyDrinks(): void {
+    const team = this.result!.drinkTeam!;
+    let overflow = 0;
+    for (const [seatStr, n] of Object.entries(this.drink!.assignments)) {
+      const seat = Number(seatStr);
+      let left = n;
+      // Neue (Mutter-)Biere zuerst — Altbiere danach.
+      for (const beer of this.beers[seat]) {
+        if (left <= 0) break;
+        const d = Math.min(beer.remaining, left);
+        beer.remaining -= d;
+        left -= d;
+      }
+      overflow += left;
+    }
+    this.drink!.overflow = overflow;
+    this.lastOverflow[team] = overflow;
+    this.advanceAfterDrink();
+  }
+
+  private advanceAfterDrink(): void {
+    if (this.phaseTimer) { clearTimeout(this.phaseTimer); this.phaseTimer = null; }
+    const emptyA = this.teamEmpty('A');
+    const emptyB = this.teamEmpty('B');
+    if (emptyA || emptyB) {
+      if (emptyA && emptyB) {
+        if (this.settings.tieVariant === 'A') {
+          this.winner = 'draw';
+        } else {
+          this.winner = this.lastOverflow.A > this.lastOverflow.B ? 'A'
+            : this.lastOverflow.B > this.lastOverflow.A ? 'B' : 'draw';
+        }
+      } else {
+        this.winner = emptyA ? 'A' : 'B';
+      }
+      this.phase = 'gameover';
+      this.pushLog(this.winner === 'draw' ? 'Unentschieden!' : `Team ${this.winner} hat alle Biere geleert und gewinnt!`);
+      this.emitChange();
+      return;
+    }
+    this.startTeam = otherTeam(this.startTeam!);
+    this.round++;
+    this.beginRound();
+  }
+
+  private teamEmpty(team: TeamId): boolean {
+    return seatsOfTeam(team).every((s) => this.beers[s].every((b) => b.remaining === 0));
+  }
+
+  // -------------------------------------------------------- Verbindungen --
+
+  setConnected(secret: string, connected: boolean): void {
+    const p = this.players.find((x) => x.secret === secret);
+    if (!p) return;
+    p.connected = connected;
+    this.pushLog(connected ? `${p.name} ist wieder verbunden.` : `${p.name} hat die Verbindung verloren.`);
+    this.emitChange();
+  }
+
+  removeFromLobby(secret: string): void {
+    if (this.phase !== 'lobby') return;
+    const idx = this.players.findIndex((x) => x.secret === secret);
+    if (idx === -1) return;
+    const [p] = this.players.splice(idx, 1);
+    this.pushLog(`${p.name} hat die Lobby verlassen.`);
+    if (p.isHost && this.players.length > 0) this.players[0].isHost = true;
+    this.emitChange();
+  }
+
+  get isEmpty(): boolean {
+    return this.players.length === 0;
+  }
+
+  // ----------------------------------------------------------- Snapshot ---
+
+  snapshot(): GameSnapshot {
+    return {
+      code: this.code,
+      phase: this.phase,
+      settings: this.settings,
+      players: [...this.players]
+        .sort((a, b) => a.seat - b.seat)
+        .map((p) => ({ seat: p.seat, name: p.name, team: teamOfSeat(p.seat), connected: p.connected })),
+      hostSeat: this.players.find((p) => p.isHost)?.seat ?? null,
+      caps: this.caps.map((c, seat) => ({ seat, x: Math.round(c.x), y: Math.round(c.y) })),
+      simRunning: this.simRunning,
+      round: this.round,
+      omaTeam: this.omaTeam,
+      startTeam: this.startTeam,
+      jokerAvailable: { ...this.jokerAvailable },
+      jokerDecided: (['A', 'B'] as TeamId[]).filter((t) => this.jokerDecision[t] !== undefined),
+      provisional: this.provisional,
+      turn: this.turn ? { ...this.turn } : null,
+      beers: Object.fromEntries(
+        Object.entries(this.beers).map(([s, list]) => [s, list.map((b) => ({ ...b }))]),
+      ),
+      result: this.result,
+      drink: this.drink ? { ...this.drink, confirmed: [...this.drink.confirmed] } : null,
+      winner: this.winner,
+      log: [...this.log],
+    };
+  }
+
+  // -------------------------------------------------------- Persistenz ----
+
+  serialize(): unknown {
+    return {
+      code: this.code,
+      settings: this.settings,
+      players: this.players,
+      phase: this.phase,
+      caps: this.caps,
+      round: this.round,
+      omaTeam: this.omaTeam,
+      startTeam: this.startTeam,
+      jokerAvailable: this.jokerAvailable,
+      jokerDecision: this.jokerDecision,
+      provisional: this.provisional,
+      turn: this.turn,
+      beers: this.beers,
+      result: this.result,
+      drink: this.drink,
+      winner: this.winner,
+      lastOverflow: this.lastOverflow,
+      log: this.log,
+      skippedExtra: [...this.skippedExtra],
+    };
+  }
+
+  static deserialize(data: any, opts: GameOptions = {}): Game {
+    const g = new Game(data.code, opts);
+    g.settings = data.settings ?? { ...DEFAULT_SETTINGS };
+    g.players = (data.players ?? []).map((p: InternalPlayer) => ({ ...p, connected: false }));
+    g.phase = data.phase ?? 'lobby';
+    g.caps = data.caps ?? START_POS.map(([x, y]) => ({ x, y, vx: 0, vy: 0 }));
+    for (const c of g.caps) { c.vx = 0; c.vy = 0; }
+    g.round = data.round ?? 0;
+    g.omaTeam = data.omaTeam ?? null;
+    g.startTeam = data.startTeam ?? null;
+    g.jokerAvailable = data.jokerAvailable ?? { A: true, B: true };
+    g.jokerDecision = data.jokerDecision ?? {};
+    g.provisional = data.provisional ?? null;
+    g.turn = data.turn ?? null;
+    g.beers = data.beers ?? {};
+    g.result = data.result ?? null;
+    g.drink = data.drink ?? null;
+    g.winner = data.winner ?? null;
+    g.lastOverflow = data.lastOverflow ?? { A: 0, B: 0 };
+    g.log = data.log ?? [];
+    g.skippedExtra = new Set(data.skippedExtra ?? []);
+    g.simRunning = false;
+    // Laufende Fristen neu setzen
+    if (g.phase === 'shooting' && g.turn) {
+      g.turn.deadline = null;
+      // Timer wird beim nächsten Zugwechsel neu gesetzt; aktueller Zug ohne Frist.
+    } else if (g.phase === 'joker') {
+      g['phaseTimer'] = setTimeout(() => {
+        for (const t of ['A', 'B'] as TeamId[]) {
+          if (g.jokerDecision[t] === undefined) g.jokerDecision[t] = false;
+        }
+        (g as any).resolveRound();
+      }, JOKER_WINDOW_MS);
+    } else if (g.phase === 'drinking' && g.result && !g.result.drinkTeam) {
+      g['phaseTimer'] = setTimeout(() => (g as any).advanceAfterDrink(), NO_DRINK_AUTO_MS);
+    }
+    return g;
+  }
+
+  // -------------------------------------------------------------- Utils ---
+
+  private nameOf(seat: number): string {
+    return this.players.find((p) => p.seat === seat)?.name ?? `Sitz ${seat + 1}`;
+  }
+
+  private pushLog(msg: string): void {
+    this.log.push(msg);
+    if (this.log.length > 14) this.log.shift();
+  }
+
+  private clearTurnTimer(): void {
+    if (this.turnTimer) { clearTimeout(this.turnTimer); this.turnTimer = null; }
+    if (this.turn) this.turn.deadline = null;
+  }
+
+  private clearTimers(): void {
+    this.clearTurnTimer();
+    if (this.phaseTimer) { clearTimeout(this.phaseTimer); this.phaseTimer = null; }
+    if (this.simTimer) { clearInterval(this.simTimer); this.simTimer = null; }
+  }
+
+  destroy(): void {
+    this.clearTimers();
+  }
+
+  private emitChange(): void {
+    this.opts.onChange?.();
+  }
+
+  private emitCaps(): void {
+    this.opts.onCaps?.(this.caps.map((c, seat) => ({
+      seat, x: Math.round(c.x * 10) / 10, y: Math.round(c.y * 10) / 10,
+    })));
+  }
+}

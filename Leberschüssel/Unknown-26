@@ -1,0 +1,81 @@
+# Leberschuss — Online
+
+Das Kronkorken-Trinkspiel als Echtzeit-Online-Multiplayer für 4 Spieler (2 Teams). Die Biere stehen real vor jedem Spieler — die App verwaltet Spielfeld, Physik, Punkte, Schlücke, Joker, Runden und Spielstand.
+
+## Schnellstart
+
+Voraussetzung: Node.js ≥ 20 (empfohlen ≥ 22 für SQLite-Persistenz).
+
+```bash
+npm run install:all   # Abhängigkeiten für Server + Client
+npm run build         # Client (Vite) + Server (tsc) bauen
+npm start             # Server auf http://localhost:3000
+```
+
+Alle 4 Spieler öffnen die Adresse im Browser (Desktop oder Handy), einer erstellt eine Lobby und teilt den 5-stelligen Code.
+
+**Entwicklung** (zwei Terminals):
+
+```bash
+npm run dev:server    # Server mit Hot-Reload auf Port 3000
+npm run dev:client    # Vite-Dev-Server auf Port 5173 (proxyt WebSockets zum Server)
+```
+
+**Docker:**
+
+```bash
+docker build -t leberschuss .
+docker run -p 3000:3000 -v leberschuss-data:/app/server/data leberschuss
+```
+
+Läuft so auf jedem VPS sowie auf Railway, Fly.io oder Render (ein Container, keine externen Dienste).
+
+## Steuerung
+
+Auf den eigenen Kronkorken klicken/tippen, ziehen, loslassen — wie bei Billard oder Angry Birds. Zugrichtung = entgegengesetzte Schussrichtung, Zuglänge = Stärke. Eine gepunktete Linie zeigt die voraussichtliche Rollstrecke, ein Balken die Kraft. Jeder Spieler sieht das Feld so gedreht, dass die eigene Seite unten liegt.
+
+## Regeln (wie implementiert)
+
+**Aufbau.** 4 Ecken-Startfelder: oben links/rechts = Team A, unten links/rechts = Team B. Jedes Team verteidigt das Dreieck auf seiner Seite. Die roten Randfelder sind „Deine Mutter“, das X in der Mitte ist Dekoration. Eine Bande verhindert, dass Deckel das Feld verlassen. Das Team mit der zufällig vergebenen „bösen Oma“ beginnt, danach wechselt das Startrecht jede Runde. Schussreihenfolge: Startteam-Spieler 1 → diagonaler Gegner → Startteam-Spieler 2 → letzter Gegner.
+
+**Wertung.** Nur die Endposition zählt, egal wer geschossen hat. Ein Deckel im Dreieck von Team X bringt dem Gegner von X Schlücke (groß = 1, mittel = 2, Spitze = 3; bei Überlappung zählt das höherwertige Feld). Eigentore sind dadurch möglich.
+
+**Startfelder.** Wer vor seinem Schuss aus dem Startfeld geschossen wird, verliert ihn. Liegt nach den regulären Schüssen ein Deckel auf einem Startfeld, schießt der Feld-Besitzer erneut — so lange, bis alle Startfelder frei sind (Sicherheitslimit: 16 Extra-Schüsse pro Runde).
+
+**Deine Mutter.** Liegt am Rundenende ein Deckel auf dem roten Feld von Seite X, erhält Team X zwei neue volle Biere (eins pro Spieler, mehrere Deckel stapeln). Neue Biere werden zuerst getrunken, Altbiere bleiben bestehen. Immun gegen den Joker.
+
+**Joker „Deine Oma“.** Einmal pro Spiel und Team. Nach den Schüssen öffnet sich ein Joker-Fenster (30 s): Wer die Oma spielt, löscht alle Schlücke der Runde — auch die eigenen. Mutter-Treffer bleiben.
+
+**Trinken.** Nach der Runde wird die Differenz gebildet; nur das Team mit mehr Punkten trinkt sie und verteilt sie frei zwischen beiden Spielern (z. B. 5/0, 3/2 …). Beide bestätigen per Button. Überschuss über das restliche Bier verfällt.
+
+**Sieg.** Wer zuerst alle Biere (inkl. Mutter-Biere) geleert hat, gewinnt. Leeren beide Teams in derselben Runde: Variante A = Unentschieden, Variante B = mehr übrige Schlücke gewinnt (Lobby-Einstellung).
+
+**Lobby-Einstellungen.** Schlücke pro Bier (1–30, Standard 10), Tiebreak-Variante, optionaler Schusstimer (aus/30/60/90 s — bei Ablauf verfällt der Schuss).
+
+## Architektur & Tech-Stack
+
+```
+shared/   Spielfeld-Geometrie, Physik-Konstanten, Typen (TypeScript, von beiden Seiten genutzt)
+server/   Node.js + Express + Socket.IO — autoritative Simulation & Spiellogik
+client/   React + Vite — Canvas-Rendering, Eingabe, HUD
+```
+
+- **Autoritativer Server:** Die gesamte Physik und Spiellogik läuft ausschließlich auf dem Server. Clients senden nur Zugvektoren und erhalten Zustands-Snapshots plus Live-Positionen (~30 Hz) während der Bewegung. Das verhindert Cheating und Desyncs; da das Spiel rundenbasiert ist, ist Latenz unkritisch.
+- **Physik:** Maßgeschneiderte deterministische 2D-Engine (Trägheit, Gleitreibung, Bandenabpraller, elastische Impulsübertragung Deckel-gegen-Deckel). Für Kreise auf einem Rechteck ist das exakter und leichter zu betreiben als eine WASM-Engine wie Rapier — kein zusätzliches Binary, identisches Verhalten auf jeder Plattform.
+- **Rendering:** Canvas 2D mit Interpolation und DPI-Skalierung — für 4 Deckel auf statischem Feld flüssiger und robuster als eine WebGL-Bibliothek, läuft auch auf schwachen Handys.
+- **Echtzeit:** Socket.IO (WebSocket mit Fallback, Rooms, Acknowledgements, Auto-Reconnect).
+- **Persistenz & Reconnect:** Spielstände werden bei jedem Zustandswechsel gespeichert (SQLite via `node:sqlite`, automatischer Fallback auf JSON-Datei) und beim Serverstart wiederhergestellt. Jeder Spieler erhält ein Token im localStorage und kann jederzeit — auch nach Browser-Neustart — an seinen Platz zurückkehren. Bricht die Verbindung eines Spielers, kann der Host dessen Schuss überspringen.
+- **Skalierung:** Ein Prozess trägt viele Räume (Simulation läuft nur während sich Deckel bewegen). Horizontal skalierbar über den Socket.IO-Redis-Adapter plus Sticky Sessions, falls je nötig.
+
+## Tests
+
+```bash
+npm run smoke                          # Headless-Test der Spiellogik (Wertung, Eigentor,
+                                       # Mutter, Joker, Extra-Schüsse, Differenz, Sieg)
+node server/test-integration.mjs       # Integrationstest über echte WebSockets
+                                       # (Server vorher mit PORT=3111 starten)
+```
+
+## Grenzen
+
+Getrunken wird auf Vertrauensbasis — die App zählt, kontrolliert aber niemanden. Lobbys ohne Spieler bleiben gespeichert, bis alle sie in der Lobby-Phase verlassen; abgeschlossene Spiele können per „Revanche“ (Host) neu gestartet werden.

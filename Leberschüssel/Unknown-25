@@ -1,0 +1,16 @@
+// ---------------------------------------------------------------------------
+// Physik-Konstanten — geteilt zwischen Server (Simulation) und Client (Vorschau).
+// ---------------------------------------------------------------------------
+
+export const DT = 1 / 60;
+/** Gleitreibung: konstante Verzögerung in Einheiten/s² */
+export const FRICTION_DECEL = 900;
+/** Unterhalb dieser Geschwindigkeit schläft ein Deckel ein */
+export const SLEEP_V = 18;
+export const REST_WALL = 0.72;
+export const REST_CAP = 0.88;
+export const MAX_SPEED = 2300;
+/** Umrechnung Zuglänge (Brett-Einheiten) -> Abschussgeschwindigkeit */
+export const DRAG_TO_SPEED = 5.5;
+/** Maximale sinnvolle Zuglänge in Brett-Einheiten */
+export const MAX_DRAG = MAX_SPEED / DRAG_TO_SPEED;

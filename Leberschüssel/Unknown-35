@@ -1,0 +1,91 @@
+import { useState } from 'react';
+import { call, storage, type Ack } from '../net';
+
+interface Props {
+  onEnter: (res: Ack & { token?: string; seat?: number; state?: any }) => void;
+}
+
+export default function Home({ onEnter }: Props) {
+  const [name, setName] = useState(storage.getName());
+  const [code, setCode] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+
+  const withName = (): string | null => {
+    const n = name.trim();
+    if (!n) {
+      setError('Bitte gib zuerst deinen Namen ein.');
+      return null;
+    }
+    storage.setName(n);
+    return n;
+  };
+
+  const create = async () => {
+    const n = withName();
+    if (!n) return;
+    setBusy(true);
+    const res = await call('room:create', { name: n });
+    setBusy(false);
+    if (res.ok) onEnter(res);
+    else setError(res.error ?? 'Fehler.');
+  };
+
+  const join = async () => {
+    const n = withName();
+    if (!n) return;
+    if (!code.trim()) {
+      setError('Bitte gib den Lobby-Code ein.');
+      return;
+    }
+    setBusy(true);
+    const res = await call('room:join', { code: code.trim().toUpperCase(), name: n });
+    setBusy(false);
+    if (res.ok) onEnter(res);
+    else setError(res.error ?? 'Fehler.');
+  };
+
+  return (
+    <div className="home">
+      <div className="home-card">
+        <h1 className="logo">LEBER<span>SCHUSS</span></h1>
+        <p className="tagline">Das Kronkorken-Trinkspiel — online mit echten Bieren.</p>
+
+        <label className="field">
+          <span>Dein Name</span>
+          <input
+            value={name}
+            maxLength={20}
+            placeholder="z. B. Jonah"
+            onChange={(e) => setName(e.target.value)}
+          />
+        </label>
+
+        <button className="btn primary" disabled={busy} onClick={create}>
+          Neue Lobby erstellen
+        </button>
+
+        <div className="divider"><span>oder</span></div>
+
+        <div className="join-row">
+          <input
+            value={code}
+            maxLength={5}
+            placeholder="CODE"
+            className="code-input"
+            onChange={(e) => setCode(e.target.value.toUpperCase())}
+            onKeyDown={(e) => { if (e.key === 'Enter') void join(); }}
+          />
+          <button className="btn" disabled={busy} onClick={join}>Beitreten</button>
+        </div>
+
+        {error && <div className="error">{error}</div>}
+
+        <p className="hint">
+          4 Spieler, 2 Teams. Jeder braucht ein echtes Bier vor sich — die App zählt Punkte,
+          Schlücke, Joker und sagt euch, wer trinken darf.
+        </p>
+      </div>
+    </div>
+  );
+}

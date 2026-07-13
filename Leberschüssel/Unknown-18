@@ -1,0 +1,100 @@
+// ---------------------------------------------------------------------------
+// Persistenz für Spielstände: node:sqlite (Node >= 22.5), Fallback auf JSON-Datei.
+// ---------------------------------------------------------------------------
+
+import fs from 'node:fs';
+import path from 'node:path';
+
+export interface Persist {
+  save(code: string, data: unknown): void;
+  load(code: string): unknown | null;
+  loadAll(): Record<string, unknown>;
+  remove(code: string): void;
+}
+
+const DATA_DIR = process.env.DATA_DIR || path.join(process.cwd(), 'data');
+
+function ensureDir(): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+}
+
+class SqlitePersist implements Persist {
+  private db: any;
+  constructor(DatabaseSync: any) {
+    ensureDir();
+    this.db = new DatabaseSync(path.join(DATA_DIR, 'leberschuss.db'));
+    this.db.exec(
+      'CREATE TABLE IF NOT EXISTS rooms (code TEXT PRIMARY KEY, data TEXT NOT NULL, updated_at INTEGER NOT NULL)',
+    );
+  }
+  save(code: string, data: unknown): void {
+    this.db
+      .prepare('INSERT INTO rooms (code, data, updated_at) VALUES (?, ?, ?) ON CONFLICT(code) DO UPDATE SET data = excluded.data, updated_at = excluded.updated_at')
+      .run(code, JSON.stringify(data), Date.now());
+  }
+  load(code: string): unknown | null {
+    const row = this.db.prepare('SELECT data FROM rooms WHERE code = ?').get(code);
+    return row ? JSON.parse(row.data) : null;
+  }
+  loadAll(): Record<string, unknown> {
+    const rows = this.db.prepare('SELECT code, data FROM rooms').all();
+    const out: Record<string, unknown> = {};
+    for (const r of rows) out[r.code] = JSON.parse(r.data);
+    return out;
+  }
+  remove(code: string): void {
+    this.db.prepare('DELETE FROM rooms WHERE code = ?').run(code);
+  }
+}
+
+class JsonPersist implements Persist {
+  private file = path.join(DATA_DIR, 'rooms.json');
+  private cache: Record<string, unknown> = {};
+  private saveTimer: ReturnType<typeof setTimeout> | null = null;
+
+  constructor() {
+    ensureDir();
+    try {
+      this.cache = JSON.parse(fs.readFileSync(this.file, 'utf8'));
+    } catch {
+      this.cache = {};
+    }
+  }
+  private flushSoon(): void {
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      try {
+        fs.writeFileSync(this.file, JSON.stringify(this.cache));
+      } catch (e) {
+        console.error('Persistenz-Fehler:', e);
+      }
+    }, 300);
+  }
+  save(code: string, data: unknown): void {
+    this.cache[code] = data;
+    this.flushSoon();
+  }
+  load(code: string): unknown | null {
+    return this.cache[code] ?? null;
+  }
+  loadAll(): Record<string, unknown> {
+    return { ...this.cache };
+  }
+  remove(code: string): void {
+    delete this.cache[code];
+    this.flushSoon();
+  }
+}
+
+export async function createPersist(): Promise<Persist> {
+  try {
+    const mod: any = await import('node:sqlite');
+    const p = new SqlitePersist(mod.DatabaseSync);
+    console.log('Persistenz: SQLite (node:sqlite)');
+    return p;
+  } catch {
+    console.log('Persistenz: JSON-Datei (node:sqlite nicht verfügbar)');
+    return new JsonPersist();
+  }
+}

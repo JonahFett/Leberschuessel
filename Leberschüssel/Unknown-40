@@ -1,0 +1,49 @@
+import { io, type Socket } from 'socket.io-client';
+
+export const socket: Socket = io({ autoConnect: true });
+
+export interface Ack {
+  ok: boolean;
+  error?: string;
+  [key: string]: unknown;
+}
+
+export function call<T extends Ack = Ack>(event: string, payload?: unknown): Promise<T> {
+  return new Promise((resolve) => {
+    socket.timeout(10_000).emit(event, payload ?? {}, (err: unknown, res: T) => {
+      if (err) resolve({ ok: false, error: 'Keine Antwort vom Server.' } as T);
+      else resolve(res ?? ({ ok: false, error: 'Keine Antwort.' } as T));
+    });
+  });
+}
+
+const TOKEN_KEY = 'leberschuss.token';
+const SEAT_KEY = 'leberschuss.seat';
+const NAME_KEY = 'leberschuss.name';
+
+export const storage = {
+  getToken(): string | null {
+    return localStorage.getItem(TOKEN_KEY);
+  },
+  getSeat(): number | null {
+    const s = localStorage.getItem(SEAT_KEY);
+    return s === null ? null : Number(s);
+  },
+  setSession(token: string, seat: number): void {
+    localStorage.setItem(TOKEN_KEY, token);
+    localStorage.setItem(SEAT_KEY, String(seat));
+  },
+  setSeat(seat: number): void {
+    localStorage.setItem(SEAT_KEY, String(seat));
+  },
+  clearSession(): void {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(SEAT_KEY);
+  },
+  getName(): string {
+    return localStorage.getItem(NAME_KEY) ?? '';
+  },
+  setName(name: string): void {
+    localStorage.setItem(NAME_KEY, name);
+  },
+};

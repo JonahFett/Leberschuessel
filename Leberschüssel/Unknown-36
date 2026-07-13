@@ -1,0 +1,394 @@
+import { useEffect, useRef } from 'react';
+import type { GameSnapshot } from '@shared/types';
+import {
+  BOARD_W, BOARD_H, CAP_R, START_FIELDS, START_POS,
+  MUTTER_TOP, MUTTER_BOTTOM, TRI_TOP, TRI_BOTTOM, DECO_STAR, DECO_X,
+  type Poly,
+} from '@shared/board';
+import { FRICTION_DECEL, DRAG_TO_SPEED, MAX_SPEED, MAX_DRAG } from '@shared/sim';
+import { socket } from '../net';
+
+interface Props {
+  state: GameSnapshot;
+  seat: number;
+  canShoot: boolean;
+  onShot: (dx: number, dy: number) => void;
+}
+
+interface Pt { x: number; y: number; }
+
+const COLORS = {
+  mat: '#1b2032',
+  matEdge: '#10131f',
+  yellow: '#f0a92d',
+  yellowDim: '#e09a20',
+  red: '#d8342c',
+  capA: '#3aa0ff',
+  capB: '#ff5470',
+  white: '#f5f2ea',
+};
+
+export default function BoardCanvas({ state, seat, canShoot, onShot }: Props) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+  const targets = useRef<Pt[]>(START_POS.map(([x, y]) => ({ x, y })));
+  const display = useRef<Pt[]>(START_POS.map(([x, y]) => ({ x, y })));
+  const aim = useRef<{ active: boolean; px: number; py: number }>({ active: false, px: 0, py: 0 });
+  const stateRef = useRef(state);
+  const canShootRef = useRef(canShoot);
+  stateRef.current = state;
+  canShootRef.current = canShoot;
+
+  const rotated = seat < 2; // Team A sieht das Feld gedreht — eigene Seite immer unten.
+
+  // Snapshot-Positionen übernehmen (autoritativ)
+  useEffect(() => {
+    for (const c of state.caps) {
+      targets.current[c.seat] = { x: c.x, y: c.y };
+      const d = display.current[c.seat];
+      if (Math.hypot(d.x - c.x, d.y - c.y) > 400) {
+        display.current[c.seat] = { x: c.x, y: c.y };
+      }
+    }
+  }, [state.caps]);
+
+  // Live-Positionen während der Simulation
+  useEffect(() => {
+    const onCaps = (caps: { seat: number; x: number; y: number }[]) => {
+      for (const c of caps) targets.current[c.seat] = { x: c.x, y: c.y };
+    };
+    socket.on('caps', onCaps);
+    return () => { socket.off('caps', onCaps); };
+  }, []);
+
+  // Render-Loop
+  useEffect(() => {
+    let raf = 0;
+    const loop = (time: number) => {
+      raf = requestAnimationFrame(loop);
+      const canvas = canvasRef.current;
+      const wrap = wrapRef.current;
+      if (!canvas || !wrap) return;
+
+      const rect = wrap.getBoundingClientRect();
+      if (rect.width < 10 || rect.height < 10) return;
+      const aspect = BOARD_W / BOARD_H;
+      let w = rect.width;
+      let h = w / aspect;
+      if (h > rect.height) { h = rect.height; w = h * aspect; }
+      const dpr = window.devicePixelRatio || 1;
+      const pw = Math.round(w * dpr);
+      const ph = Math.round(h * dpr);
+      if (canvas.width !== pw || canvas.height !== ph) {
+        canvas.width = pw;
+        canvas.height = ph;
+        canvas.style.width = `${w}px`;
+        canvas.style.height = `${h}px`;
+      }
+
+      // Interpolation
+      for (let s = 0; s < 4; s++) {
+        const d = display.current[s];
+        const t = targets.current[s];
+        d.x += (t.x - d.x) * 0.35;
+        d.y += (t.y - d.y) * 0.35;
+      }
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) return;
+      draw(ctx, pw, ph, stateRef.current, display.current, aim.current, rotated, seat, canShootRef.current, time);
+    };
+    raf = requestAnimationFrame(loop);
+    return () => cancelAnimationFrame(raf);
+  }, [rotated, seat]);
+
+  // Eingabe (Maus + Touch über Pointer-Events)
+  const toBoard = (e: React.PointerEvent): Pt => {
+    const canvas = canvasRef.current!;
+    const rect = canvas.getBoundingClientRect();
+    const k = rect.width / BOARD_W;
+    let bx = (e.clientX - rect.left) / k;
+    let by = (e.clientY - rect.top) / k;
+    if (rotated) { bx = BOARD_W - bx; by = BOARD_H - by; }
+    return { x: bx, y: by };
+  };
+
+  const onPointerDown = (e: React.PointerEvent) => {
+    if (!canShootRef.current) return;
+    const p = toBoard(e);
+    const cap = targets.current[seat];
+    if (Math.hypot(p.x - cap.x, p.y - cap.y) <= CAP_R * 3.5) {
+      aim.current = { active: true, px: p.x, py: p.y };
+      (e.target as HTMLElement).setPointerCapture(e.pointerId);
+      e.preventDefault();
+    }
+  };
+
+  const onPointerMove = (e: React.PointerEvent) => {
+    if (!aim.current.active) return;
+    const p = toBoard(e);
+    aim.current.px = p.x;
+    aim.current.py = p.y;
+  };
+
+  const onPointerUp = (e: React.PointerEvent) => {
+    if (!aim.current.active) return;
+    aim.current.active = false;
+    const p = toBoard(e);
+    const cap = targets.current[seat];
+    const dx = p.x - cap.x;
+    const dy = p.y - cap.y;
+    if (Math.hypot(dx, dy) >= 12 && canShootRef.current) {
+      onShot(dx, dy);
+    }
+  };
+
+  return (
+    <div ref={wrapRef} className="board-wrap">
+      <canvas
+        ref={canvasRef}
+        className={`board-canvas ${canShoot ? 'can-shoot' : ''}`}
+        onPointerDown={onPointerDown}
+        onPointerMove={onPointerMove}
+        onPointerUp={onPointerUp}
+        onPointerCancel={() => { aim.current.active = false; }}
+      />
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------
+// Zeichnen
+// ---------------------------------------------------------------------------
+
+function draw(
+  ctx: CanvasRenderingContext2D,
+  pw: number,
+  ph: number,
+  state: GameSnapshot,
+  caps: Pt[],
+  aim: { active: boolean; px: number; py: number },
+  rotated: boolean,
+  mySeat: number,
+  canShoot: boolean,
+  time: number,
+): void {
+  const k = pw / BOARD_W;
+  const M = (x: number, y: number): [number, number] =>
+    rotated ? [(BOARD_W - x) * k, (BOARD_H - y) * k] : [x * k, y * k];
+
+  ctx.clearRect(0, 0, pw, ph);
+
+  // Matte
+  ctx.fillStyle = COLORS.matEdge;
+  roundRect(ctx, 0, 0, pw, ph, 18 * k);
+  ctx.fill();
+  ctx.fillStyle = COLORS.mat;
+  roundRect(ctx, 6 * k, 6 * k, pw - 12 * k, ph - 12 * k, 14 * k);
+  ctx.fill();
+
+  const poly = (p: Poly) => {
+    ctx.beginPath();
+    p.forEach(([x, y], i) => {
+      const [sx, sy] = M(x, y);
+      if (i === 0) ctx.moveTo(sx, sy);
+      else ctx.lineTo(sx, sy);
+    });
+    ctx.closePath();
+  };
+
+  // Wertungs-Dreiecke (Zonen einzeln, mit dunkler Fuge)
+  for (const zones of [TRI_TOP, TRI_BOTTOM]) {
+    for (const z of zones) {
+      poly(z.poly);
+      ctx.fillStyle = COLORS.yellow;
+      ctx.fill();
+      ctx.strokeStyle = COLORS.mat;
+      ctx.lineWidth = 5 * k;
+      ctx.stroke();
+    }
+    // Zonenwerte
+    for (const z of zones) {
+      const [cx, cy] = polyCenter(z.poly);
+      const [sx, sy] = M(cx, cy);
+      ctx.fillStyle = 'rgba(27,32,50,0.55)';
+      ctx.font = `700 ${34 * k}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(String(z.value), sx, sy);
+    }
+  }
+
+  // Startfelder
+  for (let s = 0; s < 4; s++) {
+    poly(START_FIELDS[s]);
+    ctx.fillStyle = s === mySeat ? COLORS.yellow : COLORS.yellowDim;
+    ctx.fill();
+    if (s === mySeat) {
+      ctx.strokeStyle = COLORS.white;
+      ctx.lineWidth = 2.5 * k;
+      ctx.stroke();
+    }
+  }
+
+  // "Deine Mutter"
+  for (const m of [MUTTER_TOP, MUTTER_BOTTOM]) {
+    poly(m);
+    ctx.fillStyle = COLORS.red;
+    ctx.fill();
+  }
+
+  // Deko-Mitte
+  poly(DECO_STAR);
+  ctx.strokeStyle = COLORS.yellow;
+  ctx.lineWidth = 3 * k;
+  ctx.stroke();
+  ctx.strokeStyle = COLORS.red;
+  ctx.lineWidth = 16 * k;
+  ctx.lineCap = 'round';
+  for (const [[x1, y1], [x2, y2]] of DECO_X) {
+    const [sx1, sy1] = M(x1, y1);
+    const [sx2, sy2] = M(x2, y2);
+    ctx.beginPath();
+    ctx.moveTo(sx1, sy1);
+    ctx.lineTo(sx2, sy2);
+    ctx.stroke();
+  }
+  ctx.lineCap = 'butt';
+
+  // Schussvorschau (unter den Deckeln)
+  if (aim.active) {
+    const cap = caps[mySeat];
+    const dx = aim.px - cap.x;
+    const dy = aim.py - cap.y;
+    const len = Math.hypot(dx, dy);
+    if (len > 4) {
+      const [cx, cy] = M(cap.x, cap.y);
+      const [px, py] = M(aim.px, aim.py);
+
+      // Zugband
+      ctx.strokeStyle = 'rgba(245,242,234,0.45)';
+      ctx.lineWidth = 3 * k;
+      ctx.setLineDash([8 * k, 8 * k]);
+      ctx.beginPath();
+      ctx.moveTo(cx, cy);
+      ctx.lineTo(px, py);
+      ctx.stroke();
+      ctx.setLineDash([]);
+
+      // Voraussichtliche Rollstrecke (ohne Kollisionen)
+      const speed = Math.min(len * DRAG_TO_SPEED, MAX_SPEED);
+      const dist = (speed * speed) / (2 * FRICTION_DECEL);
+      const ux = -dx / len;
+      const uy = -dy / len;
+      ctx.fillStyle = 'rgba(240,169,45,0.9)';
+      const dots = Math.min(24, Math.floor(dist / 90));
+      for (let i = 1; i <= dots; i++) {
+        const [sx, sy] = M(cap.x + ux * (dist * i) / dots, cap.y + uy * (dist * i) / dots);
+        if (sx < 0 || sy < 0 || sx > pw || sy > ph) break;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 3.5 * k, 0, Math.PI * 2);
+        ctx.fill();
+      }
+
+      // Kraftanzeige
+      const power = speed / MAX_SPEED;
+      ctx.fillStyle = 'rgba(16,19,31,0.75)';
+      roundRect(ctx, cx - 40 * k, cy + 50 * k, 80 * k, 12 * k, 6 * k);
+      ctx.fill();
+      ctx.fillStyle = power > 0.85 ? COLORS.red : COLORS.yellow;
+      roundRect(ctx, cx - 40 * k, cy + 50 * k, 80 * k * power, 12 * k, 6 * k);
+      ctx.fill();
+    }
+  }
+
+  // Kronkorken
+  const shooter = currentShooterFromSnapshot(state);
+  for (let s = 0; s < 4; s++) {
+    const c = caps[s];
+    const [sx, sy] = M(c.x, c.y);
+    const r = CAP_R * k;
+    const teamColor = s < 2 ? COLORS.capA : COLORS.capB;
+
+    // Aktiver Schütze: pulsierender Ring
+    if (shooter === s && !state.simRunning) {
+      const pulse = 0.5 + 0.5 * Math.sin(time / 280);
+      ctx.strokeStyle = `rgba(240,169,45,${0.35 + 0.5 * pulse})`;
+      ctx.lineWidth = 4 * k;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r + (7 + 4 * pulse) * k, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    // Schatten
+    ctx.fillStyle = 'rgba(0,0,0,0.35)';
+    ctx.beginPath();
+    ctx.arc(sx + 2 * k, sy + 3 * k, r, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Korpus mit gezacktem Rand
+    ctx.fillStyle = teamColor;
+    ctx.beginPath();
+    ctx.arc(sx, sy, r, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(0,0,0,0.3)';
+    ctx.lineWidth = 2 * k;
+    ctx.setLineDash([3 * k, 2.2 * k]);
+    ctx.beginPath();
+    ctx.arc(sx, sy, r - 1.5 * k, 0, Math.PI * 2);
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    // Innenfläche
+    ctx.fillStyle = 'rgba(255,255,255,0.18)';
+    ctx.beginPath();
+    ctx.arc(sx, sy, r * 0.68, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Initiale
+    const p = state.players.find((pl) => pl.seat === s);
+    ctx.fillStyle = COLORS.white;
+    ctx.font = `700 ${r * 1.05}px system-ui, sans-serif`;
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText((p?.name?.[0] ?? '?').toUpperCase(), sx, sy + 1 * k);
+
+    if (s === mySeat && canShoot) {
+      ctx.strokeStyle = COLORS.white;
+      ctx.lineWidth = 2 * k;
+      ctx.beginPath();
+      ctx.arc(sx, sy, r + 2.5 * k, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+}
+
+function currentShooterFromSnapshot(state: GameSnapshot): number | null {
+  if (state.phase !== 'shooting' || !state.turn) return null;
+  if (state.turn.extraSeat !== null) return state.turn.extraSeat;
+  if (state.turn.index < 4) return state.turn.order[state.turn.index];
+  return null;
+}
+
+function polyCenter(p: Poly): [number, number] {
+  let x = 0;
+  let y = 0;
+  for (const [px, py] of p) { x += px; y += py; }
+  return [x / p.length, y / p.length];
+}
+
+function roundRect(
+  ctx: CanvasRenderingContext2D,
+  x: number, y: number, w: number, h: number, r: number,
+): void {
+  const rr = Math.min(r, w / 2, h / 2);
+  ctx.beginPath();
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
+  ctx.closePath();
+}
+
+export { currentShooterFromSnapshot };

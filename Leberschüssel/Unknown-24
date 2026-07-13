@@ -1,0 +1,97 @@
+// ---------------------------------------------------------------------------
+// Spielfeld-Geometrie
+// Abgeleitet aus dem offiziellen Leberschuss-Spielfeld (227 x 672 px Vorlage),
+// skaliert auf 1000 x 2960 Einheiten. y = 0 ist die obere Kante (Team A).
+// ---------------------------------------------------------------------------
+
+export const BOARD_W = 1000;
+export const BOARD_H = 2960;
+export const CAP_R = 32; // Kronkorken-Radius
+export const WALL_MARGIN = 12; // Bande
+
+export type Vec = [number, number];
+export type Poly = Vec[];
+
+const mirror = (p: Poly): Poly => p.map(([x, y]) => [x, BOARD_H - y] as Vec);
+
+// "Deine Mutter" — rote T-Felder am oberen und unteren Rand.
+// Oben = Seite von Team A, unten = Seite von Team B.
+export const MUTTER_TOP: Poly = [
+  [407, 26], [593, 26], [593, 120], [540, 120],
+  [540, 205], [460, 205], [460, 120], [407, 120],
+];
+export const MUTTER_BOTTOM: Poly = mirror(MUTTER_TOP);
+
+// Startfelder (gelbe Fünfecke in den vier Ecken).
+// Sitz 0 = oben links, 1 = oben rechts (Team A) / 2 = unten links, 3 = unten rechts (Team B)
+const START_TL: Poly = [[35, 66], [211, 66], [211, 210], [123, 273], [35, 210]];
+const START_TR: Poly = [[789, 66], [965, 66], [965, 210], [877, 273], [789, 210]];
+export const START_FIELDS: Poly[] = [START_TL, START_TR, mirror(START_TL), mirror(START_TR)];
+
+// Startpositionen der Kronkorken (Zentren der Startfelder)
+export const START_POS: Vec[] = [[123, 150], [877, 150], [123, 2810], [877, 2810]];
+
+// Wertungs-Dreiecke. Oberes Dreieck = verteidigt von Team A (Treffer zählen für B),
+// unteres Dreieck = verteidigt von Team B (Treffer zählen für A).
+// Spitze (kleinstes Feld) = 3 Schlücke, Mitte = 2, Basis (größtes Feld) = 1.
+export interface Zone { value: 1 | 2 | 3; poly: Poly; }
+
+export const TRI_TOP: Zone[] = [
+  { value: 3, poly: [[500, 273], [635, 528], [365, 528]] },
+  { value: 2, poly: [[635, 528], [792, 824], [208, 824], [365, 528]] },
+  { value: 1, poly: [[792, 824], [892, 1013], [108, 1013], [208, 824]] },
+];
+export const TRI_BOTTOM: Zone[] = TRI_TOP.map((z) => ({ value: z.value, poly: mirror(z.poly) }));
+
+// Deko in der Spielfeldmitte (keine Spielwirkung) — nur fürs Rendering.
+export const DECO_STAR: Poly = [
+  [500, 1310], [530, 1450], [620, 1480], [530, 1510],
+  [500, 1650], [470, 1510], [380, 1480], [470, 1450],
+];
+export const DECO_X: [Vec, Vec][] = [
+  [[455, 1435], [545, 1525]],
+  [[545, 1435], [455, 1525]],
+];
+
+// ---------------------------------------------------------------------------
+// Geometrie-Helfer
+// ---------------------------------------------------------------------------
+
+export function pointInPoly(x: number, y: number, poly: Poly): boolean {
+  let inside = false;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    const [xi, yi] = poly[i];
+    const [xj, yj] = poly[j];
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+  }
+  return inside;
+}
+
+export function distPointSeg(
+  px: number, py: number, ax: number, ay: number, bx: number, by: number,
+): number {
+  const dx = bx - ax;
+  const dy = by - ay;
+  const l2 = dx * dx + dy * dy;
+  let t = l2 === 0 ? 0 : ((px - ax) * dx + (py - ay) * dy) / l2;
+  t = Math.max(0, Math.min(1, t));
+  return Math.hypot(px - (ax + t * dx), py - (ay + t * dy));
+}
+
+/** Berührt ein Kreis (Kronkorken) das Polygon? (Überlappung, nicht nur Mittelpunkt) */
+export function circleTouchesPoly(cx: number, cy: number, r: number, poly: Poly): boolean {
+  if (pointInPoly(cx, cy, poly)) return true;
+  for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
+    if (distPointSeg(cx, cy, poly[j][0], poly[j][1], poly[i][0], poly[i][1]) <= r) return true;
+  }
+  return false;
+}
+
+/** Höchster Zonenwert, den der Kronkorken berührt (0 = keiner). */
+export function zoneValue(cx: number, cy: number, r: number, zones: Zone[]): number {
+  let best = 0;
+  for (const z of zones) {
+    if (z.value > best && circleTouchesPoly(cx, cy, r, z.poly)) best = z.value;
+  }
+  return best;
+}

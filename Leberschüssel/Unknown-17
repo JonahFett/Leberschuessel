@@ -1,0 +1,89 @@
+// ---------------------------------------------------------------------------
+// Deterministische 2D-Physik für Kronkorken (Kreise) auf dem Spielfeld.
+// Trägheit, Gleitreibung, Bandenabpraller, elastische Impulsübertragung.
+// Läuft ausschließlich autoritativ auf dem Server.
+// ---------------------------------------------------------------------------
+
+import { BOARD_W, BOARD_H, CAP_R, WALL_MARGIN } from '../../shared/board.js';
+import {
+  DT, FRICTION_DECEL, SLEEP_V, REST_WALL, REST_CAP,
+} from '../../shared/sim.js';
+
+export { DT, FRICTION_DECEL, SLEEP_V, REST_WALL, REST_CAP, MAX_SPEED, DRAG_TO_SPEED } from '../../shared/sim.js';
+
+export interface Body {
+  x: number;
+  y: number;
+  vx: number;
+  vy: number;
+}
+
+const MIN_X = WALL_MARGIN + CAP_R;
+const MAX_X = BOARD_W - WALL_MARGIN - CAP_R;
+const MIN_Y = WALL_MARGIN + CAP_R;
+const MAX_Y = BOARD_H - WALL_MARGIN - CAP_R;
+
+export function allAsleep(bodies: Body[]): boolean {
+  return bodies.every((b) => b.vx === 0 && b.vy === 0);
+}
+
+/** Ein Simulationsschritt (1/60 s). */
+export function step(bodies: Body[]): void {
+  // Reibung + Integration + Bande
+  for (const b of bodies) {
+    const v = Math.hypot(b.vx, b.vy);
+    if (v > 0) {
+      const nv = v - FRICTION_DECEL * DT;
+      if (nv <= SLEEP_V) {
+        b.vx = 0;
+        b.vy = 0;
+      } else {
+        const s = nv / v;
+        b.vx *= s;
+        b.vy *= s;
+      }
+    }
+    b.x += b.vx * DT;
+    b.y += b.vy * DT;
+
+    if (b.x < MIN_X) { b.x = MIN_X; b.vx = -b.vx * REST_WALL; }
+    else if (b.x > MAX_X) { b.x = MAX_X; b.vx = -b.vx * REST_WALL; }
+    if (b.y < MIN_Y) { b.y = MIN_Y; b.vy = -b.vy * REST_WALL; }
+    else if (b.y > MAX_Y) { b.y = MAX_Y; b.vy = -b.vy * REST_WALL; }
+  }
+
+  // Deckel-gegen-Deckel-Kollisionen (2 Iterationen für Stabilität)
+  for (let iter = 0; iter < 2; iter++) {
+    for (let i = 0; i < bodies.length; i++) {
+      for (let j = i + 1; j < bodies.length; j++) {
+        const a = bodies[i];
+        const b = bodies[j];
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let d = Math.hypot(dx, dy);
+        if (d === 0) { dx = 0.01; dy = 0; d = 0.01; }
+        if (d >= CAP_R * 2) continue;
+
+        const nx = dx / d;
+        const ny = dy / d;
+
+        // Überlappung auflösen
+        const overlap = CAP_R * 2 - d;
+        a.x -= (nx * overlap) / 2;
+        a.y -= (ny * overlap) / 2;
+        b.x += (nx * overlap) / 2;
+        b.y += (ny * overlap) / 2;
+
+        // Impulsübertragung (gleiche Masse, Restitution)
+        const rvn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+        if (rvn < 0) {
+          const imp = (-(1 + REST_CAP) * rvn) / 2;
+          a.vx -= imp * nx;
+          a.vy -= imp * ny;
+          b.vx += imp * nx;
+          b.vy += imp * ny;
+        }
+      }
+    }
+  }
+}

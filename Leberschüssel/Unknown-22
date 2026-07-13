@@ -1,0 +1,91 @@
+// ---------------------------------------------------------------------------
+// Raumverwaltung: Lobby-Codes, Tokens, Reconnect, Persistenz-Anbindung.
+// ---------------------------------------------------------------------------
+
+import type { Server } from 'socket.io';
+import { Game, GameError, type GameOptions } from './game.js';
+import type { Persist } from './persist.js';
+
+const CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
+
+export class RoomManager {
+  private rooms = new Map<string, Game>();
+
+  constructor(private io: Server, private persist: Persist) {
+    // Beim Start alle gespeicherten Räume wiederherstellen.
+    const all = this.persist.loadAll();
+    for (const [code, data] of Object.entries(all)) {
+      try {
+        const game = Game.deserialize(data, this.gameOptions(code));
+        this.rooms.set(code, game);
+      } catch (e) {
+        console.error(`Raum ${code} konnte nicht wiederhergestellt werden:`, e);
+      }
+    }
+    if (this.rooms.size > 0) console.log(`${this.rooms.size} Raum/Räume wiederhergestellt.`);
+  }
+
+  private gameOptions(code: string): GameOptions {
+    return {
+      onChange: () => {
+        const game = this.rooms.get(code);
+        if (!game) return;
+        this.io.to(code).emit('state', game.snapshot());
+        this.persist.save(code, game.serialize());
+      },
+      onCaps: (caps) => {
+        this.io.to(code).volatile.emit('caps', caps);
+      },
+    };
+  }
+
+  private newCode(): string {
+    for (;;) {
+      let code = '';
+      for (let i = 0; i < 5; i++) {
+        code += CODE_ALPHABET[Math.floor(Math.random() * CODE_ALPHABET.length)];
+      }
+      if (!this.rooms.has(code)) return code;
+    }
+  }
+
+  create(name: string): { game: Game; secret: string; seat: number } {
+    const code = this.newCode();
+    const game = new Game(code, this.gameOptions(code));
+    this.rooms.set(code, game);
+    const player = game.addPlayer(name);
+    return { game, secret: player.secret, seat: player.seat };
+  }
+
+  join(code: string, name: string): { game: Game; secret: string; seat: number } {
+    const game = this.get(code);
+    const player = game.addPlayer(name);
+    return { game, secret: player.secret, seat: player.seat };
+  }
+
+  get(code: string): Game {
+    const normalized = String(code || '').trim().toUpperCase();
+    const game = this.rooms.get(normalized);
+    if (!game) throw new GameError('Raum nicht gefunden.');
+    return game;
+  }
+
+  /** Token: "CODE.SECRET" */
+  resume(token: string): { game: Game; secret: string; seat: number } {
+    const [code, secret] = String(token || '').split('.');
+    const game = this.get(code);
+    const player = game.playerBySecret(secret);
+    return { game, secret: player.secret, seat: player.seat };
+  }
+
+  leaveLobby(code: string, secret: string): void {
+    const game = this.rooms.get(code);
+    if (!game) return;
+    game.removeFromLobby(secret);
+    if (game.isEmpty) {
+      game.destroy();
+      this.rooms.delete(code);
+      this.persist.remove(code);
+    }
+  }
+}

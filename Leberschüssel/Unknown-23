@@ -1,0 +1,127 @@
+// ---------------------------------------------------------------------------
+// Geteilte Typen zwischen Server und Client
+// ---------------------------------------------------------------------------
+
+export type TeamId = 'A' | 'B';
+export type Phase = 'lobby' | 'shooting' | 'joker' | 'drinking' | 'gameover';
+
+export interface Settings {
+  /** Schlücke pro Bier (Lobby-Einstellung, Standard 10) */
+  sipsPerBeer: number;
+  /** Tiebreak-Variante: A = Unentschieden, B = mehr übrige Schlücke gewinnt */
+  tieVariant: 'A' | 'B';
+  /** Schusstimer in Sekunden, 0 = aus */
+  shotTimerSec: number;
+}
+
+export const DEFAULT_SETTINGS: Settings = {
+  sipsPerBeer: 10,
+  tieVariant: 'A',
+  shotTimerSec: 0,
+};
+
+/** Sitz -> Team: 0 (oben links) & 1 (oben rechts) = A, 2 (unten links) & 3 (unten rechts) = B */
+export function teamOfSeat(seat: number): TeamId {
+  return seat < 2 ? 'A' : 'B';
+}
+export function seatsOfTeam(team: TeamId): number[] {
+  return team === 'A' ? [0, 1] : [2, 3];
+}
+export function otherTeam(team: TeamId): TeamId {
+  return team === 'A' ? 'B' : 'A';
+}
+
+export interface PlayerInfo {
+  seat: number;
+  name: string;
+  team: TeamId;
+  connected: boolean;
+}
+
+export interface Beer {
+  remaining: number;
+}
+
+export interface CapState {
+  seat: number;
+  x: number;
+  y: number;
+}
+
+export interface RoundResult {
+  /** Gewertete Schlücke (nach Joker) */
+  sipsA: number;
+  sipsB: number;
+  /** Erspielte Schlücke vor Joker */
+  rawSipsA: number;
+  rawSipsB: number;
+  jokerUsedBy: TeamId[];
+  /** Mutter-Treffer: betroffenes Team + Anzahl der Deckel */
+  mutterHits: { team: TeamId; count: number }[];
+  /** Differenz — nur das führende Team trinkt */
+  net: number;
+  drinkTeam: TeamId | null;
+}
+
+export interface TurnState {
+  /** Schussreihenfolge (Sitze) */
+  order: number[];
+  /** Index in order (0..3), 4 = reguläre Schüsse fertig */
+  index: number;
+  /** Sitz mit aktuellem Extra-Schuss (Startfeld belegt), sonst null */
+  extraSeat: number | null;
+  shotsTaken: number[];
+  lostShots: number[];
+  extraCount: number;
+  /** Epoch-ms Frist für den aktuellen Schuss (nur bei aktivem Timer) */
+  deadline: number | null;
+}
+
+export interface DrinkState {
+  /** Sitz -> zugeteilte Schlücke (nur Sitze des trinkenden Teams) */
+  assignments: Record<number, number>;
+  confirmed: number[];
+  overflow: number;
+}
+
+export interface GameSnapshot {
+  code: string;
+  phase: Phase;
+  settings: Settings;
+  players: PlayerInfo[];
+  hostSeat: number | null;
+  caps: CapState[];
+  simRunning: boolean;
+  round: number;
+  omaTeam: TeamId | null;
+  startTeam: TeamId | null;
+  jokerAvailable: Record<TeamId, boolean>;
+  /** Teams, die im Joker-Fenster bereits entschieden haben */
+  jokerDecided: TeamId[];
+  /** Vorläufige Rundenwertung (im Joker-Fenster sichtbar) */
+  provisional: { sipsA: number; sipsB: number } | null;
+  turn: TurnState | null;
+  /** Sitz -> Biere (Index 0 = neuestes/aktives Bier) */
+  beers: Record<number, Beer[]>;
+  result: RoundResult | null;
+  drink: DrinkState | null;
+  winner: TeamId | 'draw' | null;
+  log: string[];
+}
+
+// --- Socket-Events (informell) ---
+// C→S  room:create  { name, settings? }            ack: { ok, code, token, seat, state }
+// C→S  room:join    { code, name }                 ack: { ok, code, token, seat, state } | { ok:false, error }
+// C→S  room:resume  { token }                      ack: { ok, code, seat, state } | { ok:false, error }
+// C→S  room:seat    { seat }                       ack: { ok, seat } | { ok:false, error }
+// C→S  room:settings{ settings }                   ack
+// C→S  room:start   {}                             ack
+// C→S  game:shot    { dx, dy }  (Zugvektor in Brettkoordinaten; Schuss geht entgegengesetzt)
+// C→S  game:joker   { play }
+// C→S  game:assign  { assignments }
+// C→S  game:confirmDrink {}
+// C→S  game:next    {}          (Weiter bei Runde ohne Trinker)
+// C→S  game:skip    {}          (Host: aktuellen Schuss überspringen)
+// C→S  game:rematch {}
+// S→C  state  GameSnapshot
+// S→C  caps   CapState[]   (volatile, während der Simulation ~30 Hz)

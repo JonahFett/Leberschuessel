@@ -1,0 +1,133 @@
+import { useState } from 'react';
+import type { GameSnapshot, Settings } from '@shared/types';
+import { call } from '../net';
+
+interface Props {
+  state: GameSnapshot;
+  seat: number;
+  onSeatChange: (seat: number) => void;
+  onLeave: () => void;
+}
+
+const SEAT_LABELS = ['Oben links', 'Oben rechts', 'Unten links', 'Unten rechts'];
+
+export default function Lobby({ state, seat, onSeatChange, onLeave }: Props) {
+  const [error, setError] = useState<string | null>(null);
+  const isHost = state.hostSeat === seat;
+
+  const playerAt = (s: number) => state.players.find((p) => p.seat === s);
+
+  const pickSeat = async (s: number) => {
+    if (s === seat || playerAt(s)) return;
+    const res = await call('room:seat', { seat: s });
+    if (res.ok) onSeatChange(s);
+    else setError(res.error ?? 'Fehler.');
+  };
+
+  const updateSettings = async (patch: Partial<Settings>) => {
+    const res = await call('room:settings', { settings: patch });
+    if (!res.ok) setError(res.error ?? 'Fehler.');
+  };
+
+  const start = async () => {
+    const res = await call('room:start');
+    if (!res.ok) setError(res.error ?? 'Fehler.');
+  };
+
+  const copyCode = () => {
+    void navigator.clipboard?.writeText(state.code).catch(() => {});
+  };
+
+  const seatCard = (s: number) => {
+    const p = playerAt(s);
+    const mine = s === seat;
+    return (
+      <button
+        key={s}
+        className={`seat-card ${mine ? 'mine' : ''} ${p ? 'taken' : 'free'}`}
+        onClick={() => void pickSeat(s)}
+        disabled={!!p && !mine}
+      >
+        <span className="seat-pos">{SEAT_LABELS[s]}</span>
+        <span className="seat-name">
+          {p ? p.name : 'Frei'}
+          {mine && ' (Du)'}
+          {p && state.hostSeat === s && ' ★'}
+        </span>
+        {p && !p.connected && <span className="seat-off">getrennt</span>}
+      </button>
+    );
+  };
+
+  return (
+    <div className="lobby">
+      <div className="lobby-card">
+        <h2>Lobby</h2>
+        <div className="code-box" onClick={copyCode} title="Code kopieren">
+          Code: <strong>{state.code}</strong> ⧉
+        </div>
+        <p className="hint">Teile den Code mit deinen Mitspielern. 4 Spieler werden benötigt.</p>
+
+        <div className="team-block">
+          <div className="team-title team-a">Team A — oberes Feld</div>
+          <div className="seat-grid">{seatCard(0)}{seatCard(1)}</div>
+        </div>
+        <div className="team-block">
+          <div className="team-title team-b">Team B — unteres Feld</div>
+          <div className="seat-grid">{seatCard(2)}{seatCard(3)}</div>
+        </div>
+
+        <div className="settings">
+          <h3>Einstellungen {isHost ? '' : '(nur Host ★)'}</h3>
+          <label className="setting-row">
+            <span>Schlücke pro Bier</span>
+            <input
+              type="number"
+              min={1}
+              max={30}
+              value={state.settings.sipsPerBeer}
+              disabled={!isHost}
+              onChange={(e) => void updateSettings({ sipsPerBeer: Number(e.target.value) })}
+            />
+          </label>
+          <label className="setting-row">
+            <span>Beide Teams fertig</span>
+            <select
+              value={state.settings.tieVariant}
+              disabled={!isHost}
+              onChange={(e) => void updateSettings({ tieVariant: e.target.value as 'A' | 'B' })}
+            >
+              <option value="A">Variante A — Unentschieden</option>
+              <option value="B">Variante B — mehr übrige Schlücke gewinnt</option>
+            </select>
+          </label>
+          <label className="setting-row">
+            <span>Schusstimer</span>
+            <select
+              value={state.settings.shotTimerSec}
+              disabled={!isHost}
+              onChange={(e) => void updateSettings({ shotTimerSec: Number(e.target.value) })}
+            >
+              <option value={0}>Aus</option>
+              <option value={30}>30 Sekunden</option>
+              <option value={60}>60 Sekunden</option>
+              <option value={90}>90 Sekunden</option>
+            </select>
+          </label>
+        </div>
+
+        {error && <div className="error">{error}</div>}
+
+        <div className="lobby-actions">
+          <button className="btn ghost" onClick={onLeave}>Verlassen</button>
+          {isHost && (
+            <button className="btn primary" disabled={state.players.length !== 4} onClick={() => void start()}>
+              {state.players.length === 4 ? 'Spiel starten' : `Warte auf Spieler (${state.players.length}/4)`}
+            </button>
+          )}
+          {!isHost && <span className="hint">Der Host startet das Spiel.</span>}
+        </div>
+      </div>
+    </div>
+  );
+}
